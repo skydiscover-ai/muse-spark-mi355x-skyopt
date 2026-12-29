@@ -1,0 +1,58 @@
+From c9bcae3cd8688fac157dd73c11ef8bc952da4f9b Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:55 +0000
+Subject: [PATCH 068/103] part 69: serve.json sets
+ ROCM_QUICK_REDUCE_QUANTIZATION=NONE for every cell (exact all-reduce)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 23 ++++++++++++-----------
+ 1 file changed, 12 insertions(+), 11 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index b914288b..25c69c36 100644
+--- a/serve.json
++++ b/serve.json
+@@ -5,7 +5,8 @@
+     },
+     "env": {
+       "NCCL_SOCKET_IFNAME": "lo",
+-      "NCCL_IB_DISABLE": "1"
++      "NCCL_IB_DISABLE": "1",
++      "ROCM_QUICK_REDUCE_QUANTIZATION": "NONE"
+     }
+   },
+   "hicache": {
+@@ -211,16 +212,6 @@
+     },
+     "env": {}
+   },
+-  "hicache_c80": {
+-    "args": {
+-      "hicache-write-policy": "write_back",
+-      "max-running-requests": "48",
+-      "cuda-graph-max-bs-decode": "48",
+-      "stream-interval": "20",
+-      "prefill-decode-interval": "0"
+-    },
+-    "env": {}
+-  },
+   "kvnone_c6": {
+     "args": {
+       "max-running-requests": "2",
+@@ -230,5 +221,15 @@
+       "prefill-decode-interval": "128"
+     },
+     "env": {}
++  },
++  "hicache_c80": {
++    "args": {
++      "hicache-write-policy": "write_back",
++      "max-running-requests": "48",
++      "cuda-graph-max-bs-decode": "48",
++      "stream-interval": "20",
++      "prefill-decode-interval": "0"
++    },
++    "env": {}
+   }
+ }

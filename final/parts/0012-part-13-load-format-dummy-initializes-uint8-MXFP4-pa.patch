@@ -1,0 +1,35 @@
+From 7fc6a30be14c01b2ed19be65f710b08bc4ed77f6 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sun, 1 Nov 2026 02:49:49 +0000
+Subject: [PATCH 012/103] part 13: --load-format dummy initializes uint8
+ (MXFP4) parameters
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/srt/model_loader/weight_utils.py | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/sglang/srt/model_loader/weight_utils.py b/sglang/srt/model_loader/weight_utils.py
+index a77aecb3..33d0055c 100644
+--- a/sglang/srt/model_loader/weight_utils.py
++++ b/sglang/srt/model_loader/weight_utils.py
+@@ -1787,6 +1787,19 @@ def initialize_dummy_weights(
+                 param.data.copy_(tmp_param)
+             else:
+                 param.uniform_(low, high, generator=generator)
++        elif param.dtype == torch.uint8:
++            # Packed low-bit weights (MXFP4 values, two e2m1 per byte) and their e8m0 block scales are integer storage,
++            # which the floating-point branch above never touches: uninitialized e8m0 bytes can be 0xFF (NaN) and blow
++            # up the forward. Scales get 2^-7 (byte 120); packed values get per-parameter seeded random bytes (e2m1 has
++            # no NaN encoding), so dummy weights stay finite and consistent across ranks.
++            if "scale" in name:
++                param.data.fill_(120)
++            else:
++                generator = torch.Generator(device=param.data.device)
++                generator.manual_seed(seed)
++                param.data.copy_(
++                    torch.randint(0, 256, param.shape, generator=generator, device=param.data.device, dtype=torch.int32).to(torch.uint8)
++                )
+ 
+ 
+ def maybe_remap_kv_scale_name(name: str, params_dict: dict) -> Optional[str]:

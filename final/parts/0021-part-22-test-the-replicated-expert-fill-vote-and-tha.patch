@@ -1,0 +1,269 @@
+From f5c90f438b944b579ebff79dd2c1b5517534fbbe Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sun, 1 Nov 2026 02:49:50 +0000
+Subject: [PATCH 021/103] part 22: test the replicated-expert fill vote and
+ that it never runs on the expert-parallel device group
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../eplb/test_muse_replica_fill_vote.py       | 251 ++++++++++++++++++
+ 1 file changed, 251 insertions(+)
+ create mode 100644 test/registered/eplb/test_muse_replica_fill_vote.py
+
+diff --git a/test/registered/eplb/test_muse_replica_fill_vote.py b/test/registered/eplb/test_muse_replica_fill_vote.py
+new file mode 100644
+index 00000000..4f88a942
+--- /dev/null
++++ b/test/registered/eplb/test_muse_replica_fill_vote.py
+@@ -0,0 +1,251 @@
++"""Replicated-expert fill on loaders that bypass load_weights: group vote, home-row fill, and the vote's group.
++
++MuseSpark1xMoE._fill_replicas_if_unloaded decides, by a vote over the EP group, whether the checkpoint wrote every
++replicated-expert row ("checkpoint"), none of them ("home": copy each replica row from its owner's home row), or only
++some (an error on every rank). These tests drive the product's own methods on stub MoE objects across 8 CPU processes
++(gloo, with random per-rank delays before each call) using the shipped replica map:
++
++- (a) every replica row written -> "checkpoint", no byte changes;
++- (b) no row written -> "home", every replica row equals its owner's home row bit for bit;
++- (c) one rank partially written -> RuntimeError on every rank, no deadlock;
++- (d) (b) through prepare_replicas end to end;
++- (e) an unpopulated slot (map entry -1) is neither a spurious error nor written;
++- (f) every vote all_reduce is a CPU tensor on the EP group's cpu_group, and none runs on its device_group. A device
++  collective at this point would be the first one on that device group, so its communicator would be created during
++  the weight load and its buffers would count as weight memory, shrinking the KV pool.
++
++test_vote_on_device_group_is_caught re-runs the same cases on a copy of the module whose vote is put back on the
++device group (the previous form of this code) and requires (f) to fail, so the check cannot pass vacuously.
++"""
++
++import importlib.util
++import json
++import logging
++import multiprocessing as mp
++import os
++import random
++import socket
++import sys
++import time
++import traceback
++
++import pytest
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++logger = logging.getLogger(__name__)
++
++try:
++    import torch
++    import torch.distributed as dist
++except ImportError as exc:  # logged, never a silent pass
++    logger.warning("test_muse_replica_fill_vote SKIPPED: torch is not importable (%s)", exc)
++    pytest.skip(f"torch is not importable ({exc})", allow_module_level=True)
++
++WORLD = 8
++LAYERS = (1, 2, 30, 60)
++FILL_CALLS_PER_LAYER = 6  # (a), (b), (c), (d), (e1), (e2): one vote each
++
++_CURRENT_VOTE = (
++    "                             dtype=torch.int64)\n"
++    "        torch.distributed.all_reduce(votes, op=torch.distributed.ReduceOp.SUM, group=group.cpu_group)\n"
++)
++_DEVICE_VOTE = (
++    "                             dtype=torch.int64, device=self._replica_full[0].device)\n"
++    "        torch.distributed.all_reduce(votes, op=torch.distributed.ReduceOp.SUM, group=group.device_group)\n"
++)
++
++
++def _free_port() -> int:
++    """A free TCP port in 20000-29999 (the fleet's port range; port 0 would hand out an ephemeral one)."""
++    rng = random.Random()
++    for _ in range(200):
++        port = rng.randrange(20000, 30000)
++        with socket.socket() as s:
++            try:
++                s.bind(("127.0.0.1", port))
++            except OSError:
++                continue
++            return port
++    raise RuntimeError("no free port in 20000-29999")
++
++
++def _product_module(device_vote: bool):
++    import sglang.srt.rocm_muse_spark.model as mm
++
++    if not device_vote:
++        return mm
++    src = open(mm.__file__).read()
++    assert src.count(_CURRENT_VOTE) == 1, "the vote site changed: update this test's mutation"
++    spec = importlib.util.spec_from_loader("muse_model_device_vote", loader=None)
++    mod = importlib.util.module_from_spec(spec)
++    mod.__file__ = mm.__file__
++    exec(compile(src.replace(_CURRENT_VOTE, _DEVICE_VOTE), mm.__file__, "exec"), mod.__dict__)
++    return mod
++
++
++def _replica_map_path() -> str:
++    from sglang.srt.rocm_muse_spark.expert_replicas import muse_expert_map_dirs
++
++    for d in muse_expert_map_dirs():
++        p = os.path.join(d, "replicas_hot64.json")
++        if os.path.isfile(p):
++            return p
++    raise FileNotFoundError("replicas_hot64.json not found in the package map directory")
++
++
++def _worker(rank, port, map_path, device_vote, q):
++    try:
++        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
++        dist.init_process_group("gloo", rank=rank, world_size=WORLD)
++        mm = _product_module(device_vote)
++        data = json.load(open(map_path))
++        nl = int(data["nl"])
++        cpu_g = dist.new_group(list(range(WORLD)), backend="gloo")  # a distinct group object from WORLD
++
++        class Group:  # the EP group coordinator surface the fill uses
++            device_group = dist.group.WORLD
++            cpu_group = cpu_g
++            ranks = list(range(WORLD))
++
++        calls = []  # (on cpu_group, on device_group, CPU tensor) for every all_reduce the product makes
++        real_all_reduce = torch.distributed.all_reduce
++
++        def recording_all_reduce(t, *a, **k):
++            g = k.get("group")
++            calls.append((g is Group.cpu_group, g is Group.device_group, t.device.type == "cpu"))
++            return real_all_reduce(t, *a, **k)
++
++        torch.distributed.all_reduce = recording_all_reduce
++
++        class Parallel:
++            moe_ep_group = Group()
++
++        mm.get_parallel = lambda: Parallel()
++        cur = {"d": data}
++        mm._replica_map = lambda: (cur["d"], map_path)
++
++        def enc(o, k, t):  # home row content of rank o, row k, tensor t
++            return (o * 37 + k * 5 + t * 101) % 251
++
++        def make(layer):
++            m = mm.MuseSpark1xMoE.__new__(mm.MuseSpark1xMoE)
++            torch.nn.Module.__init__(m)
++            m.layer_idx, m.num_local_experts, m.ep_rank, m._replica_nl = layer, 32, rank, nl
++            full = []
++            for t in range(4):
++                x = torch.full((nl, 3, 7), 0xAB, dtype=torch.uint8)
++                for k in range(32):
++                    x[k].fill_(enc(rank, k, t))
++                full.append(x)
++            object.__setattr__(m, "_replica_full", tuple(full))
++            m._replica_logical = list(cur["d"]["slots"][layer][rank])
++            m._replica_tables = None
++            m._replica_written = [[0] * (nl - 32) for _ in range(4)]
++            return m
++
++        rng = random.Random(rank * 7919 + 17)
++
++        def skew():
++            time.sleep(rng.uniform(0, 0.2))
++
++        for layer in LAYERS:
++            home = [int(x) for x in data["home_p2l"][layer]]
++            owner = {lg: divmod(p, 32) for p, lg in enumerate(home)}
++            m = make(layer)  # (a)
++            m._replica_written = [[3] * (nl - 32) for _ in range(4)]
++            before = [t.clone() for t in m._replica_full]
++            skew()
++            assert m._fill_replicas_if_unloaded(home) == "checkpoint", "(a)"
++            assert all(torch.equal(a, b) for a, b in zip(before, m._replica_full)), "(a) bytes changed"
++            m = make(layer)  # (b)
++            skew()
++            assert m._fill_replicas_if_unloaded(home) == "home", "(b)"
++            for t, x in enumerate(m._replica_full):
++                for j, lg in enumerate(m._replica_logical):
++                    if lg is None or int(lg) < 0:
++                        continue
++                    o, k = owner[int(lg)]
++                    assert bool((x[32 + j] == enc(o, k, t)).all()), f"(b) layer {layer} slot {j} tensor {t}"
++                for k in range(32):
++                    assert bool((x[k] == enc(rank, k, t)).all()), "(b) home row changed"
++            m = make(layer)  # (c)
++            if rank == 3:
++                m._replica_written[0][0] = 1
++            skew()
++            with pytest.raises(RuntimeError, match="partially loaded"):
++                m._fill_replicas_if_unloaded(home)
++            m = make(layer)  # (d)
++            skew()
++            m.prepare_replicas(home)
++            assert m._replica_fill == "home" and m._replica_tables is not None, "(d)"
++            de = json.loads(json.dumps(data))  # (e) one unpopulated slot on rank 5
++            de["slots"][layer][5][2] = -1
++            cur["d"] = de
++            m = make(layer)
++            m._replica_written = [[0 if (rank == 5 and j == 2) else 3 for j in range(nl - 32)] for _ in range(4)]
++            skew()
++            assert m._fill_replicas_if_unloaded(home) == "checkpoint", "(e1) spurious error or fill"
++            m = make(layer)
++            skew()
++            assert m._fill_replicas_if_unloaded(home) == "home", "(e2)"
++            for t, x in enumerate(m._replica_full):
++                for j, lg in enumerate(m._replica_logical):
++                    if lg is None or int(lg) < 0:
++                        assert bool((x[32 + j] == 0xAB).all()), "(e2) unpopulated row was written"
++                        continue
++                    o, k = owner[int(lg)]
++                    assert bool((x[32 + j] == enc(o, k, t)).all()), f"(e2) layer {layer} slot {j} tensor {t}"
++            cur["d"] = data
++        dist.barrier()
++        q.put((rank, "ok", calls))
++    except Exception:  # noqa: BLE001
++        q.put((rank, "fail", traceback.format_exc()[-2000:]))
++
++
++def _run(device_vote: bool):
++    ctx = mp.get_context("spawn")  # fresh children: no device state inherited from earlier tests in this process
++    q = ctx.Queue()
++    port, map_path = _free_port(), _replica_map_path()
++    procs = [ctx.Process(target=_worker, args=(r, port, map_path, device_vote, q)) for r in range(WORLD)]
++    for p in procs:
++        p.start()
++    results = []
++    try:
++        for _ in range(WORLD):
++            results.append(q.get(timeout=600))
++    finally:
++        for p in procs:
++            p.join(timeout=60)
++            if p.is_alive():
++                p.kill()
++    assert len(results) == WORLD, f"{len(results)}/{WORLD} ranks reported"
++    bad = [r for r in results if r[1] != "ok"]
++    assert not bad, f"cases (a)-(e) failed: {bad[:2]}"
++    return {rank: calls for rank, _, calls in results}
++
++
++def _vote_violations(calls_by_rank):
++    out = []
++    for rank, calls in sorted(calls_by_rank.items()):
++        if len(calls) != FILL_CALLS_PER_LAYER * len(LAYERS):
++            out.append(f"rank {rank}: {len(calls)} votes, expected {FILL_CALLS_PER_LAYER * len(LAYERS)}")
++        out += [f"rank {rank}: vote {c} not (cpu_group, not device_group, CPU tensor)" for c in calls
++                if not (c[0] and not c[1] and c[2])]
++    return out
++
++
++def test_replica_fill_cases_and_vote_group():
++    violations = _vote_violations(_run(device_vote=False))
++    assert not violations, "(f) " + "; ".join(violations[:4])
++
++
++def test_vote_on_device_group_is_caught():
++    violations = _vote_violations(_run(device_vote=True))
++    assert violations, "(f) did not detect a vote on the device group"
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v", "-rs"]))

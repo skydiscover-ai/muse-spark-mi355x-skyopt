@@ -1,0 +1,313 @@
+{
+ "all": {
+  "args": {
+   "warmups": "extend_shapes"
+  },
+  "env": {
+   "NCCL_SOCKET_IFNAME": "lo",
+   "NCCL_IB_DISABLE": "1",
+   "ROCM_QUICK_REDUCE_QUANTIZATION": "NONE"
+  }
+ },
+ "hicache": {
+  "args": {
+   "prefill-decode-interval": "10",
+   "scheduler-recv-interval": "5",
+   "hicache-write-policy": "write_through_selective",
+   "init-expert-location": "placement_neutral.json"
+  },
+  "env": {}
+ },
+ "kvnone": {
+  "args": {
+   "init-expert-location": "placement_neutral.json",
+   "expert-replicas": "replicas_hot64.json"
+  },
+  "env": {}
+ },
+ "hicache_c16": {
+  "args": {
+   "prefill-decode-interval": "40",
+   "scheduler-recv-interval": "20"
+  },
+  "env": {}
+ },
+ "hicache_c64": {
+  "args": {
+   "hicache-write-policy": "write_back",
+   "max-running-requests": "32",
+   "cuda-graph-max-bs-decode": "32",
+   "stream-interval": "20",
+   "prefill-decode-interval": "0"
+  },
+  "env": {}
+ },
+ "hicache_c32": {
+  "args": {
+   "max-running-requests": "24",
+   "cuda-graph-max-bs-decode": "24",
+   "stream-interval": "20",
+   "hicache-write-policy": "write_back",
+   "prefill-decode-interval": "0"
+  },
+  "env": {}
+ },
+ "kvnone_c4": {
+  "args": {
+   "cuda-graph-max-bs-decode": "2",
+   "incremental-streaming-output": true,
+   "max-running-requests": "2",
+   "prefill-decode-interval": "128",
+   "schedule-policy": "shortest-prefill-first",
+   "spec-collective-swap": true,
+   "stream-interval": "40",
+   "swa-full-tokens-ratio": "0.3"
+  },
+  "env": {
+   "SGLANG_MUSE_A16W16_TWIN": "1",
+   "SGLANG_MUSE_REPLICATED_EMBED": "1",
+   "SGLANG_MUSE_SKIP_DRAINED_SCHED_WAIT": "1",
+   "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+  }
+ },
+ "kvnone_c6": {
+  "args": {
+   "max-running-requests": "2",
+   "cuda-graph-max-bs-decode": "2",
+   "stream-interval": "20",
+   "spec-collective-swap": true,
+   "prefill-decode-interval": "128"
+  },
+  "env": {}
+ },
+ "kvnone_c8": {
+  "args": {
+   "max-running-requests": "2",
+   "cuda-graph-max-bs-decode": "2",
+   "stream-interval": "20",
+   "spec-collective-swap": true,
+   "prefill-decode-interval": "64"
+  },
+  "env": {}
+ },
+ "kvnone_c10": {
+  "args": {
+   "max-running-requests": "2",
+   "cuda-graph-max-bs-decode": "2",
+   "prefill-decode-interval": "32",
+   "swa-full-tokens-ratio": "0.3",
+   "schedule-policy": "shortest-prefill-first",
+   "stream-interval": "20",
+   "spec-collective-swap": true
+  },
+  "env": {
+   "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+  }
+ },
+ "kvnone_c12": {
+  "args": {
+   "max-running-requests": "3",
+   "cuda-graph-max-bs-decode": "3",
+   "prefill-decode-interval": "128",
+   "swa-full-tokens-ratio": "0.3",
+   "schedule-policy": "shortest-prefill-first",
+   "stream-interval": "20",
+   "spec-collective-swap": true
+  },
+  "env": {
+   "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+  }
+ },
+ "kvnone_c16": {
+  "args": {
+   "max-running-requests": "3",
+   "cuda-graph-max-bs-decode": "3",
+   "prefill-decode-interval": "128",
+   "swa-full-tokens-ratio": "0.3",
+   "schedule-policy": "shortest-prefill-first",
+   "stream-interval": "40",
+   "spec-collective-swap": true,
+   "incremental-streaming-output": true
+  },
+  "env": {
+   "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+  }
+ },
+ "kvnone_c20": {
+  "args": {
+   "max-running-requests": "5",
+   "cuda-graph-max-bs-decode": "5",
+   "prefill-decode-interval": "128",
+   "swa-full-tokens-ratio": "0.4",
+   "schedule-policy": "shortest-prefill-first",
+   "stream-interval": "40",
+   "spec-collective-swap": true,
+   "incremental-streaming-output": true
+  },
+  "env": {
+   "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+  }
+ },
+ "kvnone_c24": {
+  "args": {
+   "max-running-requests": "8",
+   "cuda-graph-max-bs-decode": "8",
+   "prefill-decode-interval": "0",
+   "swa-full-tokens-ratio": "0.3",
+   "schedule-policy": "shortest-prefill-first",
+   "stream-interval": "20",
+   "spec-collective-swap": true
+  },
+  "env": {}
+ },
+ "kvnone_c28": {
+  "args": {
+   "max-running-requests": "12",
+   "cuda-graph-max-bs-decode": "12",
+   "stream-interval": "40",
+   "prefill-decode-interval": "128",
+   "swa-full-tokens-ratio": "0.4",
+   "schedule-policy": "shortest-prefill-first",
+   "incremental-streaming-output": true
+  },
+  "env": {
+   "SGLANG_ENABLE_DFLASH_SWA_DRAFT_KV": "1"
+  }
+ },
+ "hicache_c72": {
+  "args": {
+   "hicache-write-policy": "write_back",
+   "max-running-requests": "36",
+   "cuda-graph-max-bs-decode": "36",
+   "stream-interval": "40",
+   "prefill-decode-interval": "0",
+   "incremental-streaming-output": true
+  },
+  "env": {}
+ },
+ "hicache_c80": {
+  "args": {
+   "hicache-write-policy": "write_back",
+   "max-running-requests": "48",
+   "cuda-graph-max-bs-decode": "48",
+   "stream-interval": "40",
+   "prefill-decode-interval": "0",
+   "incremental-streaming-output": true
+  },
+  "env": {}
+ },
+ "hicache_c40": {
+  "args": {
+   "hicache-write-policy": "write_back",
+   "max-running-requests": "40",
+   "cuda-graph-max-bs-decode": "40",
+   "stream-interval": "20",
+   "prefill-decode-interval": "64"
+  },
+  "env": {}
+ },
+ "hicache_c48": {
+  "args": {
+   "hicache-write-policy": "write_back",
+   "max-running-requests": "32",
+   "cuda-graph-max-bs-decode": "32",
+   "stream-interval": "20",
+   "prefill-decode-interval": "48",
+   "swa-full-tokens-ratio": "0.3"
+  },
+  "env": {}
+ },
+ "hicache_c56": {
+  "args": {
+   "hicache-write-policy": "write_back",
+   "max-running-requests": "32",
+   "cuda-graph-max-bs-decode": "32",
+   "stream-interval": "20",
+   "prefill-decode-interval": "0",
+   "enable-prefill-delayer": true,
+   "prefill-delayer-queue-min-ratio": "0.15",
+   "prefill-delayer-max-delay-ms": "100"
+  },
+  "env": {}
+ },
+ "hicache_c96": {
+  "args": {
+   "hicache-write-policy": "write_back",
+   "max-running-requests": "32",
+   "cuda-graph-max-bs-decode": "32",
+   "stream-interval": "20",
+   "prefill-decode-interval": "0"
+  },
+  "env": {}
+ },
+ "kvnone_c7": {
+  "args": {
+   "max-running-requests": "2",
+   "cuda-graph-max-bs-decode": "2",
+   "prefill-decode-interval": "64",
+   "swa-full-tokens-ratio": "0.3",
+   "schedule-policy": "shortest-prefill-first",
+   "stream-interval": "40",
+   "spec-collective-swap": true
+  },
+  "env": {
+   "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+  }
+ },
+ "kvnone_c5": {
+  "args": {
+   "max-running-requests": "2",
+   "cuda-graph-max-bs-decode": "2",
+   "prefill-decode-interval": "128",
+   "swa-full-tokens-ratio": "0.3",
+   "schedule-policy": "shortest-prefill-first",
+   "stream-interval": "40",
+   "spec-collective-swap": true,
+   "incremental-streaming-output": true
+  },
+  "env": {
+   "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+  }
+ },
+ "kvnone_c18": {
+  "args": {
+   "max-running-requests": "5",
+   "cuda-graph-max-bs-decode": "5",
+   "prefill-decode-interval": "128",
+   "swa-full-tokens-ratio": "0.4",
+   "schedule-policy": "shortest-prefill-first",
+   "stream-interval": "40",
+   "spec-collective-swap": true,
+   "incremental-streaming-output": true
+  },
+  "env": {
+   "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+  }
+ },
+ "kvnone_c17": {
+  "args": {
+   "max-running-requests": "4",
+   "cuda-graph-max-bs-decode": "4",
+   "prefill-decode-interval": "128",
+   "swa-full-tokens-ratio": "0.4",
+   "schedule-policy": "shortest-prefill-first",
+   "stream-interval": "40",
+   "spec-collective-swap": true,
+   "incremental-streaming-output": true
+  },
+  "env": {
+   "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+  }
+ },
+ "hicache_c88": {
+  "args": {
+   "hicache-write-policy": "write_back",
+   "max-running-requests": "48",
+   "cuda-graph-max-bs-decode": "48",
+   "stream-interval": "40",
+   "prefill-decode-interval": "0",
+   "incremental-streaming-output": true
+  },
+  "env": {}
+ }
+}

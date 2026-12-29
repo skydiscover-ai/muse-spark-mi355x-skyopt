@@ -1,0 +1,201 @@
+From b0fa60ef5eddf7e6719df70b59478740def6a953 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:52 +0000
+Subject: [PATCH 052/103] part 53: lm_head_select v2.1, plus two draft-graph
+ data-movement cuts
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../jit/csrc/muse_spark/lm_head_select.cuh        | 13 +++++++------
+ sglang/kernels/ops/speculative/dflash.py          | 13 +++++++++----
+ sglang/kernels/ops/speculative/lm_head_select.py  | 14 +++++++-------
+ sglang/srt/models/dflash.py                       | 15 +++++++++++----
+ sglang/srt/speculative/dflash_worker_v2.py        |  7 ++++---
+ 5 files changed, 38 insertions(+), 24 deletions(-)
+
+diff --git a/sglang/kernels/jit/csrc/muse_spark/lm_head_select.cuh b/sglang/kernels/jit/csrc/muse_spark/lm_head_select.cuh
+index 52ebeae8..53e38c78 100644
+--- a/sglang/kernels/jit/csrc/muse_spark/lm_head_select.cuh
++++ b/sglang/kernels/jit/csrc/muse_spark/lm_head_select.cuh
+@@ -365,15 +365,16 @@ __global__ __launch_bounds__(64) void verify_merge_kernel(const u64* __restrict_
+   ids[(long long)row * 64 + lane] = (long long)(0x3FFFFull - (k & 0x3FFFFull));
+ }
+ 
+-// gathered draft keys [M, 8 * 16] (signed, rank-major) -> ids int64 [M, 16], vals fp32 [M, 16] after the unary
+-// transform; four rows per wave
++// gathered draft keys [8 ranks, M, 16] (signed) -> ids int64 [M, 16], vals fp32 [M, 16] after the unary transform;
++// four rows per wave
+ __global__ __launch_bounds__(64) void draft_merge_kernel(const long long* __restrict__ keys, long long* __restrict__ ids,
+                                                          float* __restrict__ vals, int m_rows, float mult, float inv_cap,
+                                                          float cap, int has_mult, int has_cap) {
+   const int lane = threadIdx.x;
+   const int row = min((int)blockIdx.x * 4 + lane / 16, m_rows - 1);
+-  const long long* rk = keys + (long long)row * 128;
+-  const u64 k = merge8<16>([&](int s, int i) { return (u64)rk[s * 16 + i] ^ 0x8000000000000000ull; }, lane) ^
++  const u64 k = merge8<16>(
++                    [&](int s, int i) { return (u64)keys[((long long)s * m_rows + row) * 16 + i] ^ 0x8000000000000000ull; },
++                    lane) ^
+                 0x8000000000000000ull;
+   if ((int)blockIdx.x * 4 + lane / 16 >= m_rows) return;
+   const int i = lane % 16;
+@@ -429,8 +430,8 @@ void muse_lm_head_merge_verify(tvm::ffi::TensorView gathered, tvm::ffi::TensorVi
+ 
+ void muse_lm_head_merge_draft(tvm::ffi::TensorView keys, tvm::ffi::TensorView ids, tvm::ffi::TensorView vals,
+                               double mult, double inv_cap, double cap, int64_t has_mult, int64_t has_cap) {
+-  const int m = static_cast<int>(keys.size(0));
+-  host::RuntimeCheck(keys.size(1) == 128, "lm_head merge: [M, 8 x 16] keys expected");
++  const int m = static_cast<int>(keys.size(1));
++  host::RuntimeCheck(keys.size(0) == 8 && keys.size(2) == 16, "lm_head merge: [8, M, 16] keys expected");
+   host::LaunchKernel(dim3((m + 3) / 4), dim3(64), keys.device())(
+       draft_merge_kernel, static_cast<const long long*>(keys.data_ptr()), static_cast<long long*>(ids.data_ptr()),
+       static_cast<float*>(vals.data_ptr()), m, static_cast<float>(mult), static_cast<float>(inv_cap),
+diff --git a/sglang/kernels/ops/speculative/dflash.py b/sglang/kernels/ops/speculative/dflash.py
+index e717ba62..ee634afd 100644
+--- a/sglang/kernels/ops/speculative/dflash.py
++++ b/sglang/kernels/ops/speculative/dflash.py
+@@ -347,12 +347,17 @@ def selector_walk_triton(
+     uniforms,
+     temperatures,
+     greedy_mask,
++    out=None,
+ ):
++    """``out``: optional contiguous (tokens int64 [batch, slots], q fp32 [batch, slots, top_k]) to write into."""
+     batch, slots, top_k = candidate_ids.shape
+-    tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
+-    q_rows = torch.empty(
+-        (batch, slots, top_k), dtype=torch.float32, device=scores.device
+-    )
++    if out is None:
++        tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
++        q_rows = torch.empty(
++            (batch, slots, top_k), dtype=torch.float32, device=scores.device
++        )
++    else:
++        tokens, q_rows = out
+     _selector_walk_kernel[(batch,)](
+         scores.contiguous(),
+         candidate_ids.contiguous(),
+diff --git a/sglang/kernels/ops/speculative/lm_head_select.py b/sglang/kernels/ops/speculative/lm_head_select.py
+index c666e78a..e1faf4f7 100644
+--- a/sglang/kernels/ops/speculative/lm_head_select.py
++++ b/sglang/kernels/ops/speculative/lm_head_select.py
+@@ -4,7 +4,8 @@ Drop-in, byte-identical replacements on the vocab-sharded decode path:
+   * ``shard_topk64_keys``     == ``scaled_shard_topk_keys(..., k=64)`` (the sparse verify's per-rank K1 payload)
+   * ``gathered_merge64``      == ``gathered_keys_merge`` (the post-gather top-64 + decode)
+   * ``draft_topk16_keys``     == ``row_topk_keys(..., k=16)`` (the draft candidate head's per-rank keys)
+-  * ``draft_merge16``         == ``merge_candidates(..., k=16)`` including its torch unary transform
++  * ``draft_merge16``         == ``merge_candidates(..., k=16)`` including its torch unary transform, read from the
++                                 rank-major gather (no [M, world * 16] permute copy)
+ The keys carry the vocab id, so every exact top-k emits the same bytes; the verify cap and the draft transform
+ reproduce the served float operations exactly (see the .cuh header).
+ """
+@@ -90,9 +91,8 @@ def _self_check():
+         if not torch.equal(ref, draft_topk16_keys(shard, r * width)):
+             return "draft select"
+         keys.append(ref)
+-    keys = torch.cat(keys, dim=-1).contiguous()
+-    rids, rvals = merge_candidates(keys, 16, 0.1767766952966369, cap)
+-    hids, hvals = draft_merge16(keys, 0.1767766952966369, cap)
++    rids, rvals = merge_candidates(torch.cat(keys, dim=-1).contiguous(), 16, 0.1767766952966369, cap)
++    hids, hvals = draft_merge16(torch.stack(keys).contiguous(), 0.1767766952966369, cap)
+     if not (torch.equal(rids, hids) and torch.equal(rvals.view(torch.int32), hvals.view(torch.int32))):
+         return "draft merge"
+     return None
+@@ -154,15 +154,15 @@ def draft_topk16_keys(logits: torch.Tensor, col_offset: int) -> torch.Tensor:
+ 
+ 
+ def draft_merge16(keys: torch.Tensor, multiplier: float, softcap) -> tuple[torch.Tensor, torch.Tensor]:
+-    """(int64 ids, fp32 values) of merge_candidates over gathered [M, 8 x 16] keys."""
+-    m = keys.shape[0]
++    """(int64 ids, fp32 values) of merge_candidates over the rank-major gathered keys [8, M, 16]."""
++    m = keys.shape[1]
+     ids = torch.empty((m, 16), dtype=torch.int64, device=keys.device)
+     vals = torch.empty((m, 16), dtype=torch.float32, device=keys.device)
+     cap = 1.0 if softcap is None else float(softcap)
+     # torch divides by a host scalar as a product with its fp32 reciprocal
+     inv_cap = float(torch.tensor(1.0, dtype=torch.float32) / torch.tensor(cap, dtype=torch.float32))
+     _module().merge_draft(
+-        keys.contiguous(), ids, vals, float(multiplier), inv_cap, cap, int(float(multiplier) != 1.0),
++        keys, ids, vals, float(multiplier), inv_cap, cap, int(float(multiplier) != 1.0),
+         int(softcap is not None),
+     )  # fmt: skip
+     return ids, vals
+diff --git a/sglang/srt/models/dflash.py b/sglang/srt/models/dflash.py
+index 2b17acd7..b149c47a 100644
+--- a/sglang/srt/models/dflash.py
++++ b/sglang/srt/models/dflash.py
+@@ -161,10 +161,11 @@ def candidate_topk_transformed(
+         return None
+     col_offset = int(lm_head.shard_indices.org_vocab_start_index)
+     # the HIP selection and merge emit the same bytes as the Triton pair (id-carrying keys, the torch transform)
++    group = get_parallel().tp_group  # the group tensor_model_parallel_all_gather uses
+     if (
+         k == 16
+         and logits.dtype == torch.bfloat16
+-        and get_parallel().tp_size == 8
++        and group.world_size == 8
+         and lm_head_select.enabled()
+         and lm_head_select.covers(logits)
+     ):
+@@ -175,9 +176,12 @@ def candidate_topk_transformed(
+                 logits.shape[0],
+             )
+         keys = lm_head_select.draft_topk16_keys(logits, col_offset)
+-        return lm_head_select.draft_merge16(
+-            tensor_model_parallel_all_gather(keys, dim=-1), multiplier, softcap
++        # rank-major [world, M, 16]: the merge reads it in place of the [M, world * 16] permute copy
++        gathered = torch.empty(
++            (group.world_size,) + tuple(keys.shape), dtype=keys.dtype, device=keys.device
+         )
++        group.all_gather_into_tensor(gathered.view(-1, keys.shape[-1]), keys)
++        return lm_head_select.draft_merge16(gathered, multiplier, softcap)
+     keys = row_topk_keys(logits, k, col_offset)
+     return merge_candidates(
+         tensor_model_parallel_all_gather(keys, dim=-1), k, multiplier, softcap
+@@ -1407,10 +1411,12 @@ class CandidateSelector(nn.Module):
+         uniforms: torch.Tensor,
+         temperatures: torch.Tensor,
+         greedy_mask: torch.Tensor,
++        out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         """Walk one path, with q over the K candidates for the verify. greedy_mask
+         rows take the argmax, selected rather than branched, so one captured graph
+-        serves greedy and sampling batches alike."""
++        serves greedy and sampling batches alike. ``out`` (CUDA only): the
++        (tokens, q) buffers the walk writes into."""
+         if scores.is_cuda:
+             return selector_walk_triton(
+                 candidate_ids=candidate_ids,
+@@ -1418,6 +1424,7 @@ class CandidateSelector(nn.Module):
+                 uniforms=uniforms,
+                 temperatures=temperatures,
+                 greedy_mask=greedy_mask,
++                out=out,
+             )
+         top_k = self.top_k
+         temps = temperatures.view(-1, 1)
+diff --git a/sglang/srt/speculative/dflash_worker_v2.py b/sglang/srt/speculative/dflash_worker_v2.py
+index 6a3813d8..8b73884a 100644
+--- a/sglang/srt/speculative/dflash_worker_v2.py
++++ b/sglang/srt/speculative/dflash_worker_v2.py
+@@ -325,16 +325,17 @@ class _SelectorDraftSampler:
+         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :]  # pos 0 = anchor
+         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
+         # In-graph philox draw: each replay advances the generator and redraws.
+-        tokens, q_rows = self.selector.sample_path(
++        # The walk writes the static token / q buffers directly.
++        gamma = self.block_size - 1
++        self.selector.sample_path(
+             candidate_ids=candidate_ids,
+             scores=scores,
+             uniforms=self.uniforms[:bs].uniform_(),
+             temperatures=self.temperatures[:bs],
+             greedy_mask=self.greedy_mask[:bs],
++            out=(self.out[: bs * gamma].view(bs, gamma), self.q_out[:bs]),
+         )
+-        self.out[: tokens.numel()].copy_(tokens.reshape(-1))
+         self.candidate_out[:bs].copy_(candidate_ids)
+-        self.q_out[:bs].copy_(q_rows)
+ 
+ 
+ class _DominoDraftSampler:

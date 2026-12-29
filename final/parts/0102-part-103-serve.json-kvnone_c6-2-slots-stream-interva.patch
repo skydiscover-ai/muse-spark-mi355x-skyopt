@@ -1,0 +1,40 @@
+From 30fd2aad81cd2e9b2f33f7a22d1de9d4c3731ce4 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:38 +0000
+Subject: [PATCH 102/103] part 103: serve.json kvnone_c6: 2 slots,
+ stream-interval 40 with incremental streaming output, with the twin and the
+ replicated embedding
+
+Settings only (serve.json cell), exactly as measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index 0ff697f8..b15d4045 100644
+--- a/serve.json
++++ b/serve.json
+@@ -234,11 +234,18 @@
+     "args": {
+       "max-running-requests": "2",
+       "cuda-graph-max-bs-decode": "2",
+-      "stream-interval": "20",
++      "prefill-decode-interval": "128",
++      "swa-full-tokens-ratio": "0.3",
++      "schedule-policy": "shortest-prefill-first",
++      "stream-interval": "40",
+       "spec-collective-swap": true,
+-      "prefill-decode-interval": "128"
++      "incremental-streaming-output": true
+     },
+-    "env": {}
++    "env": {
++      "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000",
++      "SGLANG_MUSE_A16W16_TWIN": "1",
++      "SGLANG_MUSE_REPLICATED_EMBED": "1"
++    }
+   },
+   "kvnone_c7": {
+     "args": {

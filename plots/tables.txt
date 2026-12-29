@@ -1,0 +1,123 @@
+
+Throughput per GPU vs median interactivity
+| Point | Series | SkyOpt tok/s/GPU at intvty | B300 | B200 | GB200 | GB300 | GB300 (Dynamo SGLang) | GB300 (TRT-LLM) | TPUV7 | VR200 (Dynamo TRT-LLM) | MI355X |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| c4† | MI355X + SkyOpt (counted) | 4,580 at 524.3 | -22.3% | +1.5% | out of range | out of range | out of range | -15.1% | out of range | -85.8% | out of range |
+| c4† | MI355X + SkyOpt (counted) | 4,604 at 523.2 | -22.6% | +0.8% | out of range | out of range | out of range | -14.7% | out of range | -85.7% | out of range |
+| c4† | MI355X + SkyOpt (counted) | 4,744 at 520.5 | -22.2% | +0.6% | out of range | out of range | out of range | -12.5% | out of range | -85.4% | out of range |
+| c5† | MI355X + SkyOpt (counted) | 5,100 at 511.1 | -28.3% | -2.0% | out of range | out of range | out of range | -7.1% | out of range | -84.6% | out of range |
+| c6† | MI355X + SkyOpt (counted) | 5,714 at 504.6 | -28.1% | +3.0% | out of range | out of range | +54.6% | +3.2% | out of range | -83.1% | out of range |
+| c6† | MI355X + SkyOpt (counted) | 5,784 at 498.5 | -33.7% | -1.5% | out of range | out of range | +27.8% | +3.6% | out of range | -83.1% | out of range |
+| c7† | MI355X + SkyOpt (counted) | 6,358 at 493.1 | -32.5% | +3.2% | out of range | out of range | +27.6% | +13.1% | out of range | -81.6% | out of range |
+| c7† | MI355X + SkyOpt (counted) | 6,372 at 491.5 | -33.8% | +2.1% | out of range | out of range | +25.1% | +13.1% | out of range | -81.7% | +80.9% |
+| c7† | MI355X + SkyOpt (counted) | 6,388 at 489.8 | -35.1% | +0.9% | out of range | out of range | +22.5% | +13.1% | out of range | -81.8% | +59.5% |
+| c10† | MI355X + SkyOpt (counted) | 9,159 at 460.6 | -32.4% | +16.4% | out of range | out of range | +25.3% | +56.3% | +16.1% | -76.9% | +68.8% |
+| c16† | MI355X + SkyOpt (counted) | 13,198 at 453.8 | -5.5% | +60.4% | out of range | out of range | +69.2% | +123.3% | +55.4% | -67.6% | +133.9% |
+| c16† | MI355X + SkyOpt (counted) | 13,772 at 441.0 | -4.6% | +55.3% | out of range | +64.5% | +58.0% | +90.6% | +43.1% | -67.8% | +127.8% |
+| c17† | MI355X + SkyOpt (counted) | 14,973 at 432.6 | +1.6% | +64.1% | out of range | +62.2% | +62.7% | +66.2% | +44.5% | -66.1% | +137.3% |
+| c17† | MI355X + SkyOpt (counted) | 15,291 at 413.9 | -0.7% | +57.8% | +78.9% | +37.4% | +52.8% | +50.1% | +30.0% | -68.0% | +121.7% |
+| c18† | MI355X + SkyOpt (counted) | 16,353 at 407.2 | +4.6% | +65.2% | +79.7% | +38.4% | +58.9% | +54.2% | +35.3% | -66.7% | +130.0% |
+| c18† | MI355X + SkyOpt (counted) | 16,415 at 406.9 | +4.9% | +65.7% | +79.8% | +38.5% | +59.3% | +54.5% | +35.6% | -66.6% | +130.6% |
+| c20† | MI355X + SkyOpt (counted) | 17,180 at 396.9 | +7.3% | +68.2% | +72.6% | +33.5% | +60.0% | +52.6% | +36.5% | -66.4% | +131.1% |
+| c20† | MI355X + SkyOpt (counted) | 17,439 at 391.4 | +7.6% | +68.0% | +67.5% | +29.8% | +58.9% | +50.3% | +35.6% | -66.6% | +109.2% |
+| c20 | MI355X + SkyOpt (counted) | 17,533 at 360.5 | +1.3% | +54.4% | +35.4% | +13.1% | +38.8% | +29.5% | +22.2% | -69.9% | +80.5% |
+| c20 | MI355X + SkyOpt (counted) | 17,843 at 357.0 | +2.4% | +52.6% | +34.8% | +13.7% | +39.1% | +29.6% | +22.9% | -69.7% | +81.1% |
+| c20 | MI355X + SkyOpt (counted) | 18,092 at 348.2 | +2.0% | +44.4% | +29.6% | +11.7% | +35.9% | +26.4% | +21.1% | -70.2% | +77.2% |
+| c20 | MI355X + SkyOpt (counted) | 18,137 at 339.8 | +0.5% | +36.0% | +23.8% | +8.7% | +31.6% | +22.2% | +19.6% | -70.9% | +71.9% |
+| c28† | MI355X + SkyOpt (counted) | 23,036 at 339.2 | +27.5% | +71.9% | +56.7% | +37.8% | +66.7% | +54.8% | +51.8% | -63.1% | +117.9% |
+| c28 | MI355X + SkyOpt (counted) | 24,765 at 280.0 | +6.8% | +29.8% | +20.1% | +7.3% | +18.6% | -1.7% | +52.1% | -66.6% | +91.0% |
+| c28 | MI355X + SkyOpt (counted) | 24,773 at 277.9 | +6.4% | +28.6% | +18.4% | +4.7% | +16.9% | -3.0% | +51.8% | -66.7% | +89.9% |
+| c40 | MI355X + SkyOpt (counted) | 32,185 at 240.3 | +14.4% | +40.7% | +20.6% | -2.3% | +19.8% | +0.3% | +79.3% | -60.7% | +121.0% |
+| c48 | MI355X + SkyOpt (counted) | 36,106 at 212.2 | +8.8% | +36.0% | +13.5% | -1.9% | +15.9% | -5.4% | +84.9% | -60.5% | +125.4% |
+| c48 | MI355X + SkyOpt (counted) | 38,379 at 205.6 | +11.6% | +38.6% | +16.3% | +1.8% | +19.3% | -3.6% | +92.8% | -59.5% | +125.4% |
+| c56 | MI355X + SkyOpt (counted) | 42,085 at 168.6 | +6.9% | +23.7% | +12.0% | -1.4% | +7.3% | -14.1% | +88.4% | -63.2% | +80.2% |
+| c56 | MI355X + SkyOpt (counted) | 43,703 at 151.5 | +7.2% | +19.0% | +10.6% | -2.8% | +2.7% | -18.4% | +84.9% | -64.6% | +63.8% |
+| c64 | MI355X + SkyOpt (counted) | 47,400 at 142.0 | +14.1% | +23.9% | +16.7% | +2.6% | +7.4% | -15.6% | +94.6% | -63.1% | +66.2% |
+| c64 | MI355X + SkyOpt (counted) | 47,430 at 140.9 | +13.9% | +23.5% | +16.4% | +2.3% | +7.1% | -16.0% | +94.1% | -63.2% | +65.0% |
+| c64 | MI355X + SkyOpt (counted) | 48,329 at 134.7 | +11.8% | +23.3% | out of range | +2.4% | +6.9% | -16.9% | +94.0% | -63.4% | +64.5% |
+| c72† | MI355X + SkyOpt (counted) | 48,553 at 121.6 | +3.9% | +20.8% | out of range | -0.8% | +2.9% | -21.4% | out of range | out of range | +55.2% |
+| c72 | MI355X + SkyOpt (counted) | 48,606 at 116.9 | +1.5% | +19.8% | out of range | -2.2% | +1.6% | -22.9% | out of range | out of range | +51.2% |
+| c80† | MI355X + SkyOpt (counted) | 51,095 at 101.6 | -0.4% | +22.4% | out of range | -5.4% | +1.9% | out of range | out of range | out of range | out of range |
+| c88† | MI355X + SkyOpt (counted) | 52,240 at 99.7 | +1.0% | +24.7% | out of range | -4.5% | +3.6% | out of range | out of range | out of range | out of range |
+
+Tokens per $1 TCO vs P90 interactivity
+| Point | Series | SkyOpt tok/$ at intvty | B300 | B200 | GB200 | GB300 | GB300 (Dynamo SGLang) | GB300 (TRT-LLM) | TPUV7 | VR200 (Dynamo TRT-LLM) | MI355X |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| c4† | MI355X + SkyOpt (counted) | 11,049,022 at 441.3 | +16.6% | +29.4% | out of range | out of range | +61.0% | +20.4% | out of range | -70.5% | +28.0% |
+| c4† | MI355X + SkyOpt (counted) | 10,992,121 at 436.1 | +13.3% | +24.8% | out of range | out of range | +57.1% | +19.0% | out of range | -71.2% | +24.7% |
+| c5† | MI355X + SkyOpt (counted) | 12,240,214 at 435.8 | +26.1% | +38.8% | out of range | out of range | +74.8% | +32.5% | out of range | -67.9% | +38.8% |
+| c4† | MI355X + SkyOpt (counted) | 11,385,658 at 435.7 | +17.2% | +29.0% | out of range | out of range | +62.6% | +23.2% | out of range | -70.2% | +29.0% |
+| c6† | MI355X + SkyOpt (counted) | 13,882,413 at 430.0 | +37.3% | +52.1% | out of range | out of range | +94.1% | +49.1% | -25.0% | -64.4% | +53.9% |
+| c6† | MI355X + SkyOpt (counted) | 13,713,533 at 426.2 | +26.7% | +43.6% | out of range | out of range | +89.2% | +45.1% | -27.7% | -65.3% | +49.9% |
+| c7† | MI355X + SkyOpt (counted) | 15,293,540 at 417.7 | +22.9% | +43.5% | out of range | out of range | +52.1% | +55.6% | -23.5% | -62.3% | +62.0% |
+| c7† | MI355X + SkyOpt (counted) | 15,259,416 at 417.1 | +21.4% | +42.0% | out of range | out of range | +48.2% | +54.8% | -24.0% | -62.5% | +61.2% |
+| c7† | MI355X + SkyOpt (counted) | 15,330,403 at 412.7 | +14.3% | +35.5% | out of range | out of range | +29.2% | +52.5% | -25.7% | -62.9% | +59.5% |
+| c10† | MI355X + SkyOpt (counted) | 21,980,574 at 386.1 | +19.1% | +48.9% | +90.7% | +43.7% | +49.3% | +95.6% | -7.9% | -51.3% | +108.9% |
+| c16† | MI355X + SkyOpt (counted) | 31,675,440 at 375.9 | +55.2% | +96.9% | +144.3% | +90.2% | +110.5% | +170.9% | +26.2% | -33.0% | +191.3% |
+| c16† | MI355X + SkyOpt (counted) | 33,053,427 at 354.8 | +45.1% | +76.9% | +105.5% | +69.9% | +110.2% | +161.6% | +19.4% | -35.9% | +56.4% |
+| c17† | MI355X + SkyOpt (counted) | 35,934,356 at 351.7 | +56.5% | +89.5% | +116.4% | +80.9% | +127.1% | +181.3% | +28.1% | -31.2% | +67.6% |
+| c17† | MI355X + SkyOpt (counted) | 36,699,354 at 329.3 | +50.6% | +74.8% | +79.9% | +62.5% | +121.9% | +160.3% | +19.2% | -35.4% | +55.2% |
+| c18† | MI355X + SkyOpt (counted) | 39,246,324 at 328.6 | +60.8% | +86.4% | +91.3% | +73.3% | +136.9% | +176.3% | +27.1% | -31.1% | +65.5% |
+| c18† | MI355X + SkyOpt (counted) | 39,396,912 at 326.4 | +60.5% | +85.4% | +88.7% | +72.5% | +136.8% | +170.9% | +26.5% | -31.4% | +64.7% |
+| c20† | MI355X + SkyOpt (counted) | 41,230,910 at 320.4 | +65.5% | +89.2% | +88.0% | +76.3% | +145.0% | +166.4% | +29.3% | -29.7% | +68.1% |
+| c20† | MI355X + SkyOpt (counted) | 41,853,842 at 308.1 | +63.0% | +82.7% | +72.5% | +70.8% | +143.0% | +141.0% | +25.4% | -31.6% | +62.7% |
+| c20 | MI355X + SkyOpt (counted) | 42,078,727 at 302.0 | +61.5% | +79.4% | +65.5% | +67.9% | +140.0% | +129.8% | +23.3% | -32.6% | +59.8% |
+| c20 | MI355X + SkyOpt (counted) | 42,824,170 at 288.3 | +59.1% | +63.2% | +52.8% | +62.8% | +128.1% | +109.7% | +16.2% | -34.4% | +54.8% |
+| c20 | MI355X + SkyOpt (counted) | 43,420,758 at 275.5 | +56.7% | +50.1% | +42.5% | +57.4% | +117.7% | +93.8% | +10.1% | -36.0% | +50.1% |
+| c28† | MI355X + SkyOpt (counted) | 55,287,362 at 264.4 | +94.6% | +76.7% | +69.6% | +92.2% | +163.8% | +118.5% | +32.7% | -21.2% | +84.1% |
+| c20 | MI355X + SkyOpt (counted) | 43,528,854 at 263.0 | +52.8% | +37.9% | +32.6% | +50.6% | +106.4% | +68.8% | +3.8% | -38.2% | +44.3% |
+| c40 | MI355X + SkyOpt (counted) | 77,243,979 at 187.5 | +83.5% | +62.7% | +51.0% | +54.1% | +91.6% | +47.1% | +49.1% | -12.4% | +103.5% |
+| c28 | MI355X + SkyOpt (counted) | 59,435,605 at 184.1 | +37.0% | +23.3% | +12.5% | +16.7% | +43.9% | +10.6% | +13.1% | -34.1% | +52.7% |
+| c28 | MI355X + SkyOpt (counted) | 59,454,920 at 183.2 | +36.0% | +22.9% | +11.6% | +16.2% | +43.1% | +9.9% | +12.7% | -34.5% | +51.7% |
+| c48 | MI355X + SkyOpt (counted) | 86,654,436 at 171.3 | +79.5% | +69.5% | +46.3% | +60.3% | +92.6% | +47.1% | +56.6% | -11.6% | +103.5% |
+| c48 | MI355X + SkyOpt (counted) | 92,108,479 at 161.9 | +77.7% | +66.0% | +44.2% | +63.5% | +93.1% | +46.9% | +60.5% | -11.2% | +103.4% |
+| c56 | MI355X + SkyOpt (counted) | 101,003,601 at 138.7 | +66.7% | +52.5% | +41.5% | +59.4% | +80.7% | +40.2% | +61.8% | -14.3% | +83.7% |
+| c64 | MI355X + SkyOpt (counted) | 113,760,816 at 121.5 | +75.5% | +49.3% | +49.0% | +62.8% | +80.1% | +42.0% | +66.9% | -11.3% | +77.4% |
+| c64 | MI355X + SkyOpt (counted) | 113,832,375 at 121.1 | +75.3% | +48.8% | +48.8% | +62.5% | +79.6% | +41.5% | +66.6% | -11.5% | +76.8% |
+| c56 | MI355X + SkyOpt (counted) | 104,886,539 at 110.6 | +48.9% | +28.3% | out of range | +41.7% | +54.6% | +20.2% | +46.1% | -22.3% | +50.3% |
+| c64 | MI355X + SkyOpt (counted) | 115,989,099 at 99.9 | +50.6% | +38.2% | out of range | +48.4% | +60.2% | +23.2% | +54.0% | out of range | +54.4% |
+| c72† | MI355X + SkyOpt (counted) | 116,527,192 at 89.8 | +45.1% | +35.6% | out of range | +42.3% | +51.9% | out of range | out of range | out of range | out of range |
+| c72 | MI355X + SkyOpt (counted) | 116,655,476 at 87.3 | +43.8% | +34.9% | out of range | +41.0% | +49.9% | out of range | out of range | out of range | out of range |
+| c88† | MI355X + SkyOpt (counted) | 125,375,454 at 71.6 | +45.5% | out of range | out of range | out of range | out of range | out of range | out of range | out of range | out of range |
+| c80† | MI355X + SkyOpt (counted) | 122,627,043 at 71.1 | +42.1% | out of range | out of range | out of range | out of range | out of range | out of range | out of range | out of range |
+
+Waiting-time rule (TTFT p95 within 1.5x B300's published p95 at the same median interactivity)
+| Point | Series | TTFT p95 (s) | Bound (s) | Passes | Requests | Dropped by the benchmark |
+|---|---|---|---|---|---|---|
+| c4 | MI355X + SkyOpt (counted) | 1.9 | 5.0 | yes | 708 | none |
+| c4 | MI355X + SkyOpt (counted) | 2.1 | 6.1 | yes | 691 | none |
+| c4 | MI355X + SkyOpt (counted) | 1.9 | 5.8 | yes | 699 | none |
+| c5 | MI355X + SkyOpt (counted) | 3.0 | 5.5 | yes | 980 | none |
+| c6 | MI355X + SkyOpt (counted) | 3.8 | 7.6 | yes | 1,044 | none |
+| c6 | MI355X + SkyOpt (counted) | 3.9 | 6.6 | yes | 1,035 | none |
+| c7 | MI355X + SkyOpt (counted) | 3.2 | 8.8 | yes | 1,113 | none |
+| c7 | MI355X + SkyOpt (counted) | 3.0 | 8.5 | yes | 1,112 | none |
+| c7 | MI355X + SkyOpt (counted) | 3.3 | 9.0 | yes | 1,112 | none |
+| c10 | MI355X + SkyOpt (counted) | 3.0 | 13.9 | yes | 1,590 | none |
+| c16 | MI355X + SkyOpt (counted) | 7.2 | 12.9 | yes | 2,570 | none |
+| c16 | MI355X + SkyOpt (counted) | 12.5 | 13.8 | yes | 2,484 | none |
+| c17 | MI355X + SkyOpt (counted) | 8.9 | 12.3 | yes | 2,753 | none |
+| c17 | MI355X + SkyOpt (counted) | 5.7 | 10.9 | yes | 2,832 | none |
+| c18 | MI355X + SkyOpt (counted) | 6.5 | 10.4 | yes | 2,987 | none |
+| c18 | MI355X + SkyOpt (counted) | 6.3 | 10.4 | yes | 2,991 | none |
+| c20 | MI355X + SkyOpt (counted) | 5.5 | 7.0 | yes | 3,091 | none |
+| c20 | MI355X + SkyOpt (counted) | 3.9 | 6.7 | yes | 3,112 | none |
+| c20 | MI355X + SkyOpt (counted) | 3.7 | 6.1 | yes | 3,138 | none |
+| c20 | MI355X + SkyOpt (counted) | 3.3 | 5.5 | yes | 3,151 | none |
+| c20 | MI355X + SkyOpt (counted) | 5.9 | 9.3 | yes | 3,079 | none |
+| c20 | MI355X + SkyOpt (counted) | 8.0 | 9.7 | yes | 3,052 | none |
+| c28 | MI355X + SkyOpt (counted) | 2.7 | 12.3 | yes | 4,300 | none |
+| c28 | MI355X + SkyOpt (counted) | 2.5 | 12.0 | yes | 4,296 | none |
+| c28 | MI355X + SkyOpt (counted) | 4.5 | 5.4 | yes | 4,150 | none |
+| c40 | MI355X + SkyOpt (counted) | 8.7 | 14.0 | yes | 5,501 | InvalidInferenceResultError 1 |
+| c48 | MI355X + SkyOpt (counted) | 14.5 | 13.8 | no | 6,704 | InvalidInferenceResultError 1 |
+| c48 | MI355X + SkyOpt (counted) | 8.7 | 13.7 | yes | 7,109 | InvalidInferenceResultError 1 |
+| c56 | MI355X + SkyOpt (counted) | 2.1 | 13.9 | yes | 8,733 | InvalidInferenceResultError 1 |
+| c56 | MI355X + SkyOpt (counted) | 12.5 | 13.7 | yes | 8,413 | InvalidInferenceResultError 1 |
+| c64 | MI355X + SkyOpt (counted) | 13.4 | 14.0 | yes | 9,919 | InvalidInferenceResultError 1 |
+| c64 | MI355X + SkyOpt (counted) | 8.4 | 14.9 | yes | 10,167 | InvalidInferenceResultError 1 |
+| c64 | MI355X + SkyOpt (counted) | 13.3 | 14.0 | yes | 9,894 | InvalidInferenceResultError 1 |
+| c72 | MI355X + SkyOpt (counted) | 12.6 | 17.0 | yes | 10,642 | InvalidInferenceResultError 1 |
+| c72 | MI355X + SkyOpt (counted) | 12.6 | 16.8 | yes | 10,636 | InvalidInferenceResultError 1 |
+| c80 | MI355X + SkyOpt (counted) | 8.6 | 15.9 | yes | 11,531 | InvalidInferenceResultError 1 |
+| c88 | MI355X + SkyOpt (counted) | 12.8 | 15.8 | yes | 11,969 | InvalidInferenceResultError 1 |

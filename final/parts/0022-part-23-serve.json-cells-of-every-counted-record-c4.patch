@@ -1,0 +1,59 @@
+From 37f58619d4d6ef182afee02b3b957971c8f24507 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sun, 1 Nov 2026 02:49:51 +0000
+Subject: [PATCH 022/103] part 23: serve.json cells of every counted record
+ (c4 at 2 slots, c56 with the prefill delayer, c72 at 36 slots, c96 at 48
+ slots)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index 3a3d8d31..9dadcaff 100644
+--- a/serve.json
++++ b/serve.json
+@@ -53,8 +53,8 @@
+   },
+   "kvnone_c4": {
+     "args": {
+-      "max-running-requests": "1",
+-      "cuda-graph-max-bs-decode": "1",
++      "max-running-requests": "2",
++      "cuda-graph-max-bs-decode": "2",
+       "prefill-decode-interval": "0",
+       "swa-full-tokens-ratio": "0.3",
+       "schedule-policy": "shortest-prefill-first",
+@@ -167,15 +167,28 @@
+       "max-running-requests": "32",
+       "cuda-graph-max-bs-decode": "32",
+       "stream-interval": "20",
+-      "prefill-decode-interval": "0"
++      "prefill-decode-interval": "0",
++      "enable-prefill-delayer": true,
++      "prefill-delayer-queue-min-ratio": "0.15",
++      "prefill-delayer-max-delay-ms": "100"
+     },
+     "env": {}
+   },
+   "hicache_c96": {
+     "args": {
+       "hicache-write-policy": "write_back",
+-      "max-running-requests": "32",
+-      "cuda-graph-max-bs-decode": "32",
++      "max-running-requests": "48",
++      "cuda-graph-max-bs-decode": "48",
++      "stream-interval": "20",
++      "prefill-decode-interval": "0"
++    },
++    "env": {}
++  },
++  "hicache_c72": {
++    "args": {
++      "hicache-write-policy": "write_back",
++      "max-running-requests": "36",
++      "cuda-graph-max-bs-decode": "36",
+       "stream-interval": "20",
+       "prefill-decode-interval": "0"
+     },

@@ -1,0 +1,43 @@
+From 5ea1a981270115fee4dc524b87ba14cc82bcefcf Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Thu, 5 Nov 2026 23:34:17 +0000
+Subject: [PATCH 085/103] part 86: serve.json kvnone_c18: 5 slots, prefill
+ every 128, stream-interval 40 with incremental streaming output
+
+Settings only: the `kvnone_c18` cell in serve.json, exactly as measured.
+
+- Server args: cuda-graph-max-bs-decode 5, incremental-streaming-output True, max-running-requests 5, prefill-decode-interval 128, schedule-policy shortest-prefill-first, spec-collective-swap True, stream-interval 40, swa-full-tokens-ratio 0.4
+- Env: TORCH_NCCL_TRACE_BUFFER_SIZE=2000
+- Result (60-minute InferenceX AgentX run on this tree): 16,415 tok/s/GPU at 406.9: +4.9% vs B300 (2026-11-04), a win; B300's line there is the chord between its c16 (stream-interval 40) and c20 (20) points; estimated about -1.8% without the setting.
+- stream-interval 40 (+ incremental streaming output where set) is the setting of B300's published c4-c16 recipe. It is not a decode speedup: InferenceX's client counts the tokens before the first streamed chunk as waiting time instead of per-token time (TTFT about +100 ms, end-to-end about +2%).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/serve.json b/serve.json
+index 27b392b3..08863f19 100644
+--- a/serve.json
++++ b/serve.json
+@@ -261,5 +261,20 @@
+     "env": {
+       "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+     }
++  },
++  "kvnone_c18": {
++    "args": {
++      "max-running-requests": "5",
++      "cuda-graph-max-bs-decode": "5",
++      "prefill-decode-interval": "128",
++      "swa-full-tokens-ratio": "0.4",
++      "schedule-policy": "shortest-prefill-first",
++      "stream-interval": "40",
++      "spec-collective-swap": true,
++      "incremental-streaming-output": true
++    },
++    "env": {
++      "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
++    }
+   }
+ }

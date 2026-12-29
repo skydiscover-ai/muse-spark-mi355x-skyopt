@@ -1,0 +1,71 @@
+From e04068cc7fb0870d2974b571065f1165b54f7867 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:54 +0000
+Subject: [PATCH 065/103] part 66: SWA verify partials num_warps 2 -> 4,
+ reduce 4 -> 1 (target-side)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json                                    | 20 +++++++++----------
+ .../ops/attention/swa_verify_splitkv.py       |  4 ++--
+ 2 files changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index b914288b..2ad2c373 100644
+--- a/serve.json
++++ b/serve.json
+@@ -211,16 +211,6 @@
+     },
+     "env": {}
+   },
+-  "hicache_c80": {
+-    "args": {
+-      "hicache-write-policy": "write_back",
+-      "max-running-requests": "48",
+-      "cuda-graph-max-bs-decode": "48",
+-      "stream-interval": "20",
+-      "prefill-decode-interval": "0"
+-    },
+-    "env": {}
+-  },
+   "kvnone_c6": {
+     "args": {
+       "max-running-requests": "2",
+@@ -230,5 +220,15 @@
+       "prefill-decode-interval": "128"
+     },
+     "env": {}
++  },
++  "hicache_c80": {
++    "args": {
++      "hicache-write-policy": "write_back",
++      "max-running-requests": "48",
++      "cuda-graph-max-bs-decode": "48",
++      "stream-interval": "20",
++      "prefill-decode-interval": "0"
++    },
++    "env": {}
+   }
+ }
+diff --git a/sglang/kernels/ops/attention/swa_verify_splitkv.py b/sglang/kernels/ops/attention/swa_verify_splitkv.py
+index e24c5afe..f532defa 100644
+--- a/sglang/kernels/ops/attention/swa_verify_splitkv.py
++++ b/sglang/kernels/ops/attention/swa_verify_splitkv.py
+@@ -229,7 +229,7 @@ def swa_verify_splitkv(
+         softmax_scale,
+         16,
+         64,
+-        num_warps=2,
++        num_warps=4,  # measured best of 1/2/4 at 1-3 requests (MI355X, 8.10 -> 7.79 us/layer with the reduce below)
+         num_stages=num_stages,
+     )
+     _swa_verify_reduce[(q.shape[0], q.shape[1])](
+@@ -245,7 +245,7 @@ def swa_verify_splitkv(
+         gate,
+         0 if gate is None else gate.stride(0),
+         eps,
+-        num_warps=4,
++        num_warps=1,
+     )
+     return out
+ 

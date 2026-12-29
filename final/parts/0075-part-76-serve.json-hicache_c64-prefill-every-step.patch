@@ -1,0 +1,23 @@
+From 70880c3002c7aae1b024c2e24eb309d00bd9f123 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Thu, 5 Nov 2026 03:54:17 +0000
+Subject: [PATCH 075/103] part 76: serve.json hicache_c64 prefill every step
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/serve.json b/serve.json
+index 08591d83..b0206822 100644
+--- a/serve.json
++++ b/serve.json
+@@ -38,7 +38,7 @@
+       "max-running-requests": "32",
+       "cuda-graph-max-bs-decode": "32",
+       "stream-interval": "20",
+-      "prefill-decode-interval": "24"
++      "prefill-decode-interval": "0"
+     },
+     "env": {}
+   },

@@ -1,0 +1,24 @@
+From 48d8da732cb8ae9779b4c612da3a5192ff2bfe1a Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 20:23:35 +0000
+Subject: [PATCH 039/103] part 40: serve.json kvnone_c12
+ prefill-decode-interval 128
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/serve.json b/serve.json
+index abb6172c..e0f3abe8 100644
+--- a/serve.json
++++ b/serve.json
+@@ -91,7 +91,7 @@
+     "args": {
+       "max-running-requests": "3",
+       "cuda-graph-max-bs-decode": "3",
+-      "prefill-decode-interval": "0",
++      "prefill-decode-interval": "128",
+       "swa-full-tokens-ratio": "0.3",
+       "schedule-policy": "shortest-prefill-first",
+       "stream-interval": "20",

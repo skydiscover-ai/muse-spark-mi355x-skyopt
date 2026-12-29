@@ -1,0 +1,1246 @@
+From 6b2a3c1f5bca7afaf89bf6b21597835401268621 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sun, 1 Nov 2026 02:49:50 +0000
+Subject: [PATCH 013/103] part 14: scope every Muse Spark serving path to
+ ROCm + Muse Spark (CUDA and other models unchanged) and log how the gate
+ resolved
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/srt/arg_groups/muse_spark_hook.py      |  10 +
+ sglang/srt/distributed/parallel_state.py      |   2 +
+ sglang/srt/entrypoints/openai/serving_chat.py |  16 +-
+ sglang/srt/environ.py                         |   7 +
+ sglang/srt/layers/attention/triton_backend.py |  29 ++-
+ sglang/srt/layers/quantization/unquant.py     |   9 +-
+ .../scheduler_components/request_receiver.py  |  28 ++-
+ sglang/srt/managers/tokenizer_manager.py      |   9 +-
+ sglang/srt/mem_cache/memory_pool.py           |  15 +-
+ sglang/srt/mem_cache/pool_host/base.py        |   3 +
+ sglang/srt/mem_cache/pool_host/common.py      |   4 +-
+ .../mem_cache/storage/mmap/mmap_allocator.py  |  66 ++++--
+ .../mem_cache/storage/nixl/hicache_nixl.py    |   2 +-
+ sglang/srt/mem_cache/unified_radix_cache.py   |   9 +-
+ .../runner/decode_cuda_graph_runner.py        |   5 +-
+ sglang/srt/speculative/dflash_worker_v2.py    |  40 +++-
+ sglang/srt/utils/muse_spark_gate.py           |  31 +++
+ sglang/srt/utils/weight_checker.py            |   2 +-
+ .../test_hicache_backstop_stream_ordered.py   |   4 +
+ .../hicache/test_hicache_backup_agree.py      |   2 +
+ .../hicache/test_hicache_evict_backstop.py    |   4 +
+ .../hicache/test_hicache_tp_agree.py          |   2 +
+ .../hicache/test_hicache_tp_agree_urc.py      |   2 +
+ .../test_unified_cache_no_hicache_evict.py    |   2 +
+ .../bench_prefix_valid_fp8_commit.py          |   4 +
+ .../test_aiter_registered_input.py            |   4 +
+ .../test_dflash_deferred_topk_gate.py         |   4 +
+ .../ops/muse_spark/test_fused_kv_store_fp8.py |   4 +
+ .../test_int_custom_allgather_multi_gpu.py    |   2 +
+ .../test_prefix_valid_fp8_noscale.py          |   4 +
+ .../test_spec_tp_sync_pair_multi_gpu.py       |   2 +
+ .../mem_cache/test_thp_alloc_mmap.py          |   2 +
+ .../misc/test_muse_spark_rocm_scope.py        | 204 ++++++++++++++++++
+ .../scheduler/test_request_broadcast_shm.py   |   2 +
+ .../test_dflash_greedy_deferred_argmax.py     |   4 +
+ .../spec/dflash/test_spec_tp_sync_packed.py   |   4 +
+ 36 files changed, 478 insertions(+), 65 deletions(-)
+ create mode 100644 sglang/srt/utils/muse_spark_gate.py
+ create mode 100644 test/registered/misc/test_muse_spark_rocm_scope.py
+
+diff --git a/sglang/srt/arg_groups/muse_spark_hook.py b/sglang/srt/arg_groups/muse_spark_hook.py
+index 2dd159c8..39c88e59 100644
+--- a/sglang/srt/arg_groups/muse_spark_hook.py
++++ b/sglang/srt/arg_groups/muse_spark_hook.py
+@@ -62,10 +62,20 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
+     ):
+         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.set(True)
+         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")
++    # The ROCm Muse Spark serving paths (sglang.srt.utils.muse_spark_gate): ROCm only.
++    if _is_rocm() and not envs.SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS.is_set():
++        envs.SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS.set(True)
++        applied.append("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS=True")
+     if applied:
+         logger.info(f"{arch} environment defaults: {' '.join(applied)}")
+ 
+ 
++def _is_rocm() -> bool:
++    from sglang.srt.utils import is_hip
++
++    return is_hip()
++
++
+ def muse_spark_chat_template_default(server_args: Any) -> str | None:
+     """The checkpoint's Jinja chat template when --chat-template is not set.
+ 
+diff --git a/sglang/srt/distributed/parallel_state.py b/sglang/srt/distributed/parallel_state.py
+index 03f756ea..abc6ab4c 100644
+--- a/sglang/srt/distributed/parallel_state.py
++++ b/sglang/srt/distributed/parallel_state.py
+@@ -63,6 +63,7 @@ from sglang.srt.runtime_context import (
+     get_parallel,
+     set_global_dwdp_manager,
+ )
++from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
+ from sglang.srt.utils import (
+     get_current_device_stream_fast,
+     get_int_env_var,
+@@ -1315,6 +1316,7 @@ class GroupCoordinator:
+         if (
+             is_hip()
+             and input.dtype in (torch.int64, torch.int32)
++            and muse_spark_rocm_paths()
+             and input.dim() > 0
+             and input.is_contiguous()
+             and output.is_contiguous()
+diff --git a/sglang/srt/entrypoints/openai/serving_chat.py b/sglang/srt/entrypoints/openai/serving_chat.py
+index f1778cf3..f2ddb467 100644
+--- a/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -117,6 +117,7 @@ from sglang.srt.parser.template_detection import detect_inline_system_support
+ from sglang.srt.sampling.sampling_params import (
+     set_request_reasoning_end_token_ids,
+ )
++from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
+ from sglang.srt.utils import ImageData
+ from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
+ 
+@@ -269,6 +270,15 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
+     return config or None
+ 
+ 
++def _needs_prompt_text(is_multimodal: bool, image_data, video_data, audio_data) -> bool:
++    """Whether a chat request is rendered to prompt text up front. Stock: every request of a multimodal server.
++    ROCm Muse Spark (sglang.srt.utils.muse_spark_gate): only a request that carries media; a text-only one sends
++    its ids, or decodes them in _engine_prompt."""
++    if not is_multimodal:
++        return False
++    return not muse_spark_rocm_paths() or bool(image_data or video_data or audio_data)
++
++
+ class OpenAIServingChat(OpenAIServingBase):
+     """Handler for /v1/chat/completions requests"""
+ 
+@@ -1743,10 +1753,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                 if self._tokenizer_auto_adds_specials
+                 else {}
+             )
+-            # Only a request with media needs the rendered text up front; a
+-            # text-only one sends its ids, or decodes them in _engine_prompt.
+-            needs_prompt_text = is_multimodal and bool(
+-                image_data or video_data or audio_data
++            needs_prompt_text = _needs_prompt_text(
++                is_multimodal, image_data, video_data, audio_data
+             )
+             try:
+                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+diff --git a/sglang/srt/environ.py b/sglang/srt/environ.py
+index 966635cd..317f2b94 100644
+--- a/sglang/srt/environ.py
++++ b/sglang/srt/environ.py
+@@ -604,6 +604,13 @@ class Envs:
+     SGLANG_AITER_PAGED_PREFILL_ASM = EnvBool(True)
+     # size the KV pool after CUDA-graph capture
+     SGLANG_ENABLE_POST_CAPTURE_KV_SIZING = EnvBool(False)
++    # The ROCm Muse Spark serving paths (fused verify metadata / FP8 KV store / dead draft-KV store skip,
++    # the DFlash append graph and fused commit, the shared-memory request broadcast, the THP host pool,
++    # the tokenizer pool defaults, the HiCache agreement / backstop / lagged ready-ack sync, the integer
++    # custom all-gather and the resolved aiter GEMM). Off for every other model and platform; the Muse
++    # Spark resolution hook turns it on for MuseSparkForConditionalGeneration on ROCm
++    # (sglang.srt.utils.muse_spark_gate).
++    SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS = EnvBool(False)
+ 
+     # ===================================================================
+     # Scheduler token budgeting and admission
+diff --git a/sglang/srt/layers/attention/triton_backend.py b/sglang/srt/layers/attention/triton_backend.py
+index 506a0e45..98003534 100644
+--- a/sglang/srt/layers/attention/triton_backend.py
++++ b/sglang/srt/layers/attention/triton_backend.py
+@@ -44,7 +44,8 @@ from sglang.srt.model_executor.cuda_graph_config import (
+ )
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+ from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule, get_spec
+-from sglang.srt.utils.active_log import log_active
++from sglang.srt.utils.muse_spark_gate import resolve_and_log
++from sglang.srt.utils.active_log import log_active, log_once
+ from sglang.srt.speculative.spec_utils import (
+     draft_kv_indices_buffer_width,
+     draft_kv_indices_used_len,
+@@ -368,17 +369,32 @@ class TritonAttnBackend(AttentionBackend):
+         self.enable_deterministic = (
+             get_exec().deterministic.enable_deterministic_inference
+         )
++        # The ROCm Muse Spark paths (sglang.srt.utils.muse_spark_gate); every other server keeps the
++        # stock behaviour for the three switches below.
++        self.muse_spark_rocm_paths = resolve_and_log("TritonAttnBackend")
+         # forward_extend attends the current tokens' K/V from its arguments (the deterministic
+         # unified kernel reads them back from the cache instead).
+-        self.extend_attends_passed_kv = not self.enable_deterministic
++        self.extend_attends_passed_kv = (
++            self.muse_spark_rocm_paths and not self.enable_deterministic
++        )
+         # Target-verify replays fill only the sliding-window KV indices when every
+         # attention layer of this backend's model is windowed (e.g. a DFlash draft):
+         # forward_extend then never reads the full-context kv_indices.
+         self.verify_reads_window_only = (
+-            _all_attention_layers_windowed(getattr(model_runner, "model", None))
++            self.muse_spark_rocm_paths
++            and _all_attention_layers_windowed(getattr(model_runner, "model", None))
+             and not self.enable_deterministic
+             and self.dcp_size == 1
+         )
++        log_once(
++            ("Triton ROCm Muse Spark scope", self.muse_spark_rocm_paths, self.verify_reads_window_only),
++            "Triton backend scope: fused target-verify metadata=%s, extend attends passed K/V=%s, "
++            "fused FP8 KV store=%s, window-only verify fill=%s",
++            self.muse_spark_rocm_paths,
++            self.extend_attends_passed_kv,
++            self.muse_spark_rocm_paths and self.dcp_size == 1,
++            self.verify_reads_window_only,
++        )
+ 
+         if self.enable_deterministic:
+             # Fixed split tile size for batch invariance
+@@ -621,9 +637,9 @@ class TritonAttnBackend(AttentionBackend):
+         """Fill all cuda-graph buffers for target_verify mode."""
+         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
+         swa = self.sliding_window_size is not None and self.sliding_window_size > 0
+-        if _is_cuda or _is_hip:
++        if self.muse_spark_rocm_paths:
+             # All CSR offsets in one integer kernel (bitwise what the eager ops
+-            # below produce), then only the index gathers.
++            # below produce), then only the index gathers. ROCm Muse Spark only.
+             return self._update_target_verify_buffers_fused(
+                 plan, bs, seq_lens, spec_info, req_pool_indices, num_tokens_per_req
+             )
+@@ -733,6 +749,8 @@ class TritonAttnBackend(AttentionBackend):
+                 indptr=kv_indptr,
+                 out=self.cuda_graph_kv_indices,
+             )
++        else:
++            log_active("Triton target-verify window-only fill (full-context gather skipped)", bs)
+         if swa:
+             update_sliding_window_buffer(
+                 window_kv_indptr,
+@@ -1777,6 +1795,7 @@ class TritonAttnBackend(AttentionBackend):
+                     )
+                 elif not (
+                     self.dcp_size == 1
++                    and self.muse_spark_rocm_paths
+                     and hasattr(self.token_to_kv_pool, "set_kv_buffer_fused_fp8")
+                     and self.token_to_kv_pool.set_kv_buffer_fused_fp8(
+                         layer, loc_info, k, v, layer.k_scale, layer.v_scale
+diff --git a/sglang/srt/layers/quantization/unquant.py b/sglang/srt/layers/quantization/unquant.py
+index ee59fc9c..9c0d2545 100644
+--- a/sglang/srt/layers/quantization/unquant.py
++++ b/sglang/srt/layers/quantization/unquant.py
+@@ -37,6 +37,7 @@ from sglang.srt.runtime_context import (
+     get_lora,
+     get_platform,
+ )
++from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
+ from sglang.srt.utils import (
+     cpu_has_amx_support,
+     get_bool_env_var,
+@@ -656,7 +657,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
+             return output
+ 
+         elif _use_aiter and type(layer.weight.data) is torch.Tensor:
+-            if bias is None and x.dim() == 2 and not torch.compiler.is_compiling():
++            if (
++                bias is None
++                and x.dim() == 2
++                and not torch.compiler.is_compiling()
++                and muse_spark_rocm_paths()
++            ):
++                # ROCm Muse Spark: replay the aiter dispatch choice per (rows, layout)
+                 return _resolved_aiter_gemm(layer, x)(x)
+             if _is_gfx95 and bias is None and width_gemm_applies(x, layer.weight):
+                 return width_gemm(x, layer.weight)
+diff --git a/sglang/srt/managers/scheduler_components/request_receiver.py b/sglang/srt/managers/scheduler_components/request_receiver.py
+index eb4f7a24..de72ed96 100644
+--- a/sglang/srt/managers/scheduler_components/request_receiver.py
++++ b/sglang/srt/managers/scheduler_components/request_receiver.py
+@@ -57,6 +57,21 @@ logger = logging.getLogger(__name__)
+ _mq_request_broadcast_logged: list = []
+ 
+ 
++def _use_mq_request_broadcast(tp_group, pp_size: int) -> bool:
++    """Whether the per-step request broadcast takes the TP group's shared-memory queue instead of gloo
++    broadcast_pyobj: ROCm Muse Spark servers only (sglang.srt.utils.muse_spark_gate), one PP stage, and a
++    local-only queue."""
++    from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
++
++    mq = getattr(tp_group, "mq_broadcaster", None)
++    return (
++        muse_spark_rocm_paths()
++        and mq is not None
++        and pp_size == 1
++        and getattr(mq, "n_remote_reader", 0) == 0
++    )
++
++
+ @dataclass(kw_only=True, slots=True, frozen=True)
+ class SchedulerRequestReceiver:
+     recv_from_tokenizer: Union[zmq.Socket, ScriptedTokenizerRecvProxy, RustServer]
+@@ -204,15 +219,10 @@ class SchedulerRequestReceiver:
+                 recv_reqs = [*recv_reqs, *local_reqs]
+             if get_parallel().tp_size != 1:
+                 tp_group = get_parallel().tp_group
+-                mq = getattr(tp_group, "mq_broadcaster", None)
+-                if (
+-                    mq is not None
+-                    and get_parallel().pp_size == 1
+-                    and getattr(mq, "n_remote_reader", 0) == 0
+-                ):
+-                    # The TP group's shared-memory queue (SGLANG_USE_MESSAGE_QUEUE_BROADCASTER,
+-                    # default on): a few us per step instead of a gloo size broadcast
+-                    # (~75 us empty, ~140 us with a request, 8 ranks on one host).
++                if _use_mq_request_broadcast(tp_group, get_parallel().pp_size):
++                    # The TP group's shared-memory queue (SGLANG_USE_MESSAGE_QUEUE_BROADCASTER):
++                    # a few us per step instead of a gloo size broadcast (~75 us empty, ~140 us
++                    # with a request, 8 ranks on one host). ROCm Muse Spark only.
+                     if not _mq_request_broadcast_logged:
+                         _mq_request_broadcast_logged.append(True)
+                         logger.info(
+diff --git a/sglang/srt/managers/tokenizer_manager.py b/sglang/srt/managers/tokenizer_manager.py
+index 35d1419e..c074d575 100644
+--- a/sglang/srt/managers/tokenizer_manager.py
++++ b/sglang/srt/managers/tokenizer_manager.py
+@@ -195,6 +195,7 @@ from sglang.srt.utils.hf_transformers_utils import (
+     get_tokenizer_from_processor,
+     resolve_image_processor_backend,
+ )
++from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
+ from sglang.srt.utils.network import get_zmq_socket
+ from sglang.srt.utils.request_logger import RequestLogger
+ from sglang.srt.utils.watchdog import Watchdog
+@@ -209,7 +210,8 @@ logger = logging.getLogger(__name__)
+ 
+ 
+ def _apply_mm_tokenizer_env_defaults() -> None:
+-    """Tokenizer env defaults for the multimodal-processor path, applied
++    """Tokenizer env defaults for the ROCm Muse Spark multimodal-processor path (every other model keeps
++    TOKENIZERS_PARALLELISM=false), applied
+     before the first encode spawns the tokenizers rayon pool. setdefault
+     keeps any explicit operator setting.
+ 
+@@ -655,7 +657,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             else:
+                 self.processor = _processor
+                 self.tokenizer = get_tokenizer_from_processor(self.processor)
+-                _apply_mm_tokenizer_env_defaults()
++                if muse_spark_rocm_paths():
++                    _apply_mm_tokenizer_env_defaults()
++                else:
++                    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+         else:
+             self.mm_processor = self.processor = None
+ 
+diff --git a/sglang/srt/mem_cache/memory_pool.py b/sglang/srt/mem_cache/memory_pool.py
+index 4dd0c5b8..8f90124c 100644
+--- a/sglang/srt/mem_cache/memory_pool.py
++++ b/sglang/srt/mem_cache/memory_pool.py
+@@ -82,6 +82,7 @@ from sglang.srt.mem_cache.utils import (
+ )
+ from sglang.srt.platforms import current_platform
+ from sglang.srt.runtime_context import get_parallel
++from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
+ from sglang.srt.utils import (
+     cpu_has_amx_support,
+     is_cpu,
+@@ -2949,7 +2950,7 @@ class MHATokenToKVPool(KVCache):
+         """Scale, quantize and store BF16/FP16 K/V rows into the FP8 cache in one kernel, leaving
+         ``cache_k`` / ``cache_v`` untouched; False (nothing written) where ``set_kv_buffer`` must run."""
+         if not (
+-            (_is_cuda or _is_hip)
++            muse_spark_rocm_paths()
+             and self.dtype == fp8_dtype
+             and cache_k.dtype != self.dtype
+             and not self.is_quantized_kv_cache
+@@ -2985,6 +2986,7 @@ class MHATokenToKVPool(KVCache):
+             k_scale_is_tensor=isinstance(k_scale, torch.Tensor) and k_scale.is_cuda,
+             v_scale_is_tensor=isinstance(v_scale, torch.Tensor) and v_scale.is_cuda,
+         )
++        log_active("fused FP8 KV store (scale+quantize+store in one kernel)", int(loc.numel()))
+         return True
+ 
+     def _store_kv_layer(
+@@ -3370,13 +3372,14 @@ class MHATokenToKVPool(KVCache):
+             getattr(layer, "v_scale", None),
+             getattr(layer, "v_scale_float", None),
+         )
+-        # fuse quantization and writing into the same kernel; a None scale means no
+-        # division, as in the eager fallback below
++        # fuse quantization and writing into the same kernel; on ROCm Muse Spark a None
++        # scale also takes it (no division, as in the eager fallback below)
++        unscaled_ok = muse_spark_rocm_paths()
+         if (
+             cache_k.dtype != self.dtype
+             and self.dtype == fp8_dtype
+-            and (fused_k_scale is not None or k_scale is None)
+-            and (fused_v_scale is not None or v_scale is None)
++            and (fused_k_scale is not None or (unscaled_ok and k_scale is None))
++            and (fused_v_scale is not None or (unscaled_ok and v_scale is None))
+         ):
+             _set_kv_buffer_prefix_valid_impl_fp8(
+                 cache_k,
+@@ -3434,7 +3437,7 @@ class MHATokenToKVPool(KVCache):
+         )
+ 
+         if (
+-            not (_is_cuda or _is_hip)
++            not muse_spark_rocm_paths()
+             or self.dtype != fp8_dtype
+             or self.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
+             or self.v_row_dim != self.row_dim
+diff --git a/sglang/srt/mem_cache/pool_host/base.py b/sglang/srt/mem_cache/pool_host/base.py
+index 630e1f85..e40f80a4 100644
+--- a/sglang/srt/mem_cache/pool_host/base.py
++++ b/sglang/srt/mem_cache/pool_host/base.py
+@@ -203,6 +203,9 @@ class HostKVCache(abc.ABC):
+         self.pin_memory = pin_memory
+         self.device = device
+         self.allocator = get_allocator_from_storage(allocator_type)
++        # the THP pool's lazy populate needs the registration below (mmap_allocator.alloc_mmap)
++        if hasattr(self.allocator, "will_register"):
++            self.allocator.will_register = bool(pin_memory and (_is_cuda or _is_hip))
+         self.can_use_write_back_jit = False
+ 
+         self.dtype = dtype
+diff --git a/sglang/srt/mem_cache/pool_host/common.py b/sglang/srt/mem_cache/pool_host/common.py
+index decd4b36..f45f9d1b 100644
+--- a/sglang/srt/mem_cache/pool_host/common.py
++++ b/sglang/srt/mem_cache/pool_host/common.py
+@@ -28,6 +28,8 @@ class HostTensorAllocator:
+         """Initialize the HostTensorAllocator."""
+         self.dtype = None
+         self.dims = None
++        # set by the host pool: the buffer is host-registered (pinned) right after allocation
++        self.will_register = True
+ 
+     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
+         assert device == "cpu", (
+@@ -35,7 +37,7 @@ class HostTensorAllocator:
+         )
+         self.dtype = dtype
+         self.dims = dims
+-        return alloc_mmap(dims, dtype)
++        return alloc_mmap(dims, dtype, will_register=self.will_register)
+ 
+ 
+ class ShmHostTensorAllocator(HostTensorAllocator):
+diff --git a/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py b/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py
+index ea41ac14..8b5754fe 100644
+--- a/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py
++++ b/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py
+@@ -129,7 +129,7 @@ def _alloc_hugepage(n_bytes: int, alloc_bytes: int, extra_flags: int) -> ctypes.
+     return array
+ 
+ 
+-def _alloc_thp(n_bytes: int, alloc_bytes: int) -> ctypes.Array:
++def _alloc_thp(n_bytes: int, alloc_bytes: int, will_register: bool = True) -> ctypes.Array:
+     """Anonymous PRIVATE mmap backed by transparent huge pages (madvise THP).
+ 
+     No hugetlbfs reservation needed (works with THP 'madvise' mode and no
+@@ -190,6 +190,11 @@ def _alloc_thp(n_bytes: int, alloc_bytes: int) -> ctypes.Array:
+     if mode not in _THP_POPULATE_MODES:
+         logger.warning("Unrecognized SGLANG_THP_POPULATE=%r; using serial.", mode_raw)
+         mode, arg = "serial", ""
++    if mode == "lazy" and not will_register:
++        # lazy relies on the host registration to fault the pages in; without one the 2 MiB faults would
++        # land on the serving hot path, so populate up front instead.
++        logger.info("SGLANG_THP_POPULATE=lazy on an unregistered host pool: populating in parallel instead.")
++        mode, arg = "parallel", ""
+     t0 = time.monotonic()
+     if mode == "serial":
+         _madv(aligned, alloc_bytes, _MADV_POPULATE_WRITE)
+@@ -235,24 +240,49 @@ def _alloc_thp(n_bytes: int, alloc_bytes: int) -> ctypes.Array:
+     return array
+ 
+ 
+-def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+-    """Allocate a host tensor via anonymous mmap. Set SGLANG_HUGEPAGE_SIZE=2MB or 1GB for hugetlbfs pages, or THP for transparent huge pages (no reserved pool needed).
++def _thp_default() -> bool:
++    """The THP host pool is the default only on ROCm hosts with THP enabled (madvise / always); CUDA and every
++    other platform keep the stock MAP_SHARED + MAP_POPULATE pool unless SGLANG_HUGEPAGE_SIZE=THP asks for it
++    (SGLANG_HUGEPAGE_SIZE=OFF forces the stock pool on ROCm). ROCm alone, no model condition: the reason is a
++    platform property - amdgpu's VM teardown of a large pinned pool built from 4 KB pages is quadratic in the
++    page count (drm_buddy), and 2 MiB THP pages remove it.
+ 
+-    MAP_SHARED + MAP_POPULATE are both required so cudaHostRegister pins real,
+-    pre-faulted physical pages (otherwise pinning can race with COW or page
+-    faults and the device ends up reading stale data).
++    Pinning safety of the THP pool: MADV_POPULATE_WRITE (or, in lazy mode, the host registration's own
++    write-faulting GUP) leaves every page a resident, exclusive anonymous page, and hip/cudaHostRegister
++    long-term-pins exactly those pages (FOLL_PIN | FOLL_LONGTERM), so there is no COW or late-fault window
++    between pinning and device access. MAP_PRIVATE adds no fork hazard: the pool is never fork-inherited (no fd
++    is kept; scheduler processes are spawned, not forked, after allocation), and Linux >= 5.11 copies DMA-pinned
++    anonymous pages into a child at fork instead of COW-sharing them (MADV_POPULATE_WRITE needs >= 5.14; the
++    serial-populate fallback covers older kernels)."""
++    from sglang.srt.utils import is_hip
+ 
+-    The tensor owns the mapping; munmap fires when the tensor is freed.
+-    """
+-    # Re-read per call (not cached) so that envs.SGLANG_HUGEPAGE_SIZE.override()
+-    # works correctly in tests.
++    return is_hip() and _probe_thp_capability()
++
++
++def _resolve_hugepage_size() -> str:
++    """The host pool's page kind: SGLANG_HUGEPAGE_SIZE when set (2MB / 1GB hugetlbfs, THP, OFF = stock), else THP
++    where _thp_default() holds, else stock (""). Re-read per call so envs overrides work in tests."""
+     hugepage_size = (envs.SGLANG_HUGEPAGE_SIZE.get() or "").strip().upper()
+-    if not hugepage_size and _probe_thp_capability():
+-        # Default-ON behind the capability gate (PR rule); the env is an
+-        # override only: 2MB/1GB (hugetlbfs), THP (force), OFF (stock).
++    if not hugepage_size and _thp_default():
+         hugepage_size = "THP"
+     if hugepage_size == "OFF":
+         hugepage_size = ""
++    return hugepage_size
++
++
++def alloc_mmap(dims: tuple, dtype: torch.dtype, will_register: bool = True) -> torch.Tensor:
++    """Allocate a host tensor via anonymous mmap. Set SGLANG_HUGEPAGE_SIZE=2MB or 1GB for hugetlbfs pages, THP for transparent huge pages (no reserved pool needed), or OFF for the stock pool.
++
++    The stock pool (the default everywhere except ROCm, see _thp_default) uses
++    MAP_SHARED + MAP_POPULATE so cudaHostRegister pins real, pre-faulted physical pages (otherwise
++    pinning can race with COW or page faults and the device ends up reading stale data).
++
++    ``will_register``: the caller host-registers (pins) the tensor right after allocation; the THP pool's lazy
++    populate mode relies on that registration and is upgraded to a parallel populate otherwise.
++
++    The tensor owns the mapping; munmap fires when the tensor is freed.
++    """
++    hugepage_size = _resolve_hugepage_size()
+     n_bytes = math.prod(dims) * torch.empty([], dtype=dtype).element_size()
+ 
+     if hugepage_size == "":
+@@ -281,7 +311,7 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+             )
+         else:
+             try:
+-                array = _alloc_thp(n_bytes, alloc_bytes)
++                array = _alloc_thp(n_bytes, alloc_bytes, will_register)
+                 return torch.frombuffer(
+                     array, dtype=dtype, count=math.prod(dims)
+                 ).reshape(dims)
+@@ -329,13 +359,7 @@ def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.
+     The caller is responsible for keeping the fd open if they need to share it,
+     and closing it when they are done.
+     """
+-    hugepage_size = (envs.SGLANG_HUGEPAGE_SIZE.get() or "").strip().upper()
+-    if not hugepage_size and _probe_thp_capability():
+-        # Same capability default as alloc_mmap (PR rule) - both knob
+-        # readers must resolve identically when the env is unset.
+-        hugepage_size = "THP"
+-    if hugepage_size == "OFF":
+-        hugepage_size = ""
++    hugepage_size = _resolve_hugepage_size()  # the same resolution as alloc_mmap
+     if hugepage_size == "THP":
+         # anon-THP does not apply to a NAMED shared mapping: take the plain
+         # shm path silently (no warn) - byte-identical to stock for shm users.
+diff --git a/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py b/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py
+index d972739a..4c0a9cee 100644
+--- a/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py
++++ b/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py
+@@ -599,7 +599,7 @@ class HiCacheNixl(HiCacheStorage):
+         buffer is page-aligned -- required when O_DIRECT is on for any
+         file-based backend (POSIX/GDS/GDS_MT/3FS). pin_memory is currently
+         unused (alloc_mmap does not support it)."""
+-        buf = alloc_mmap((STORAGE_BATCH_SIZE, page_numel), dtype)
++        buf = alloc_mmap((STORAGE_BATCH_SIZE, page_numel), dtype, will_register=False)
+         self._pre_register_host(buf.data_ptr(), buf.numel() * buf.element_size(), kind)
+         return buf
+ 
+diff --git a/sglang/srt/mem_cache/unified_radix_cache.py b/sglang/srt/mem_cache/unified_radix_cache.py
+index c065e954..7ec08dc6 100644
+--- a/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -114,6 +114,7 @@ from sglang.srt.observability.metrics_collector import (
+ )
+ from sglang.srt.runtime_context import get_memory, get_model, get_observability
+ from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
++from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
+ from sglang.srt.utils.active_log import log_active
+ from sglang.srt.utils.common import ceil_align
+ from sglang.srt.utils.poll_timer import PollTimer
+@@ -361,6 +362,7 @@ class UnifiedRadixCache(BasePrefixCache):
+             or self.enable_storage
+             or self.linker is not None
+             or self.pp_size > 1
++            or not muse_spark_rocm_paths()
+         ):
+             return None
+         groups = [
+@@ -595,7 +597,9 @@ class UnifiedRadixCache(BasePrefixCache):
+             self.cache_controller is not None
+             and self.cache_controller.write_policy == "write_back"
+         )
+-        self.evict_backstop = evict_backstop_for_policy(
++        # ROCm Muse Spark only (sglang.srt.utils.muse_spark_gate): every other
++        # server keeps the stock write_through_selective eviction.
++        self.evict_backstop = muse_spark_rocm_paths() and evict_backstop_for_policy(
+             self.cache_controller.write_policy
+             if self.cache_controller is not None
+             else None
+@@ -948,7 +952,8 @@ class UnifiedRadixCache(BasePrefixCache):
+         Raises on divergence - failing loudly beats silently forking the
+         per-rank radix trees (mismatched #cached-token -> mismatched collective
+         shapes -> watchdog hang)."""
+-        if self.tp_world_size <= 1 and self.pp_size <= 1:
++        if (self.tp_world_size <= 1 and self.pp_size <= 1) or not muse_spark_rocm_paths():
++            # every server other than ROCm Muse Spark keeps the stock per-rank decision
+             return ok
+ 
+         def _reduce_min(flags: torch.Tensor) -> None:
+diff --git a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index 691ed9e9..d8761f58 100644
+--- a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -107,6 +107,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import make_extern
+ from sglang.srt.multiplex.pdmux_context import get_current_stream_idx, get_stream_groups
+ from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+ from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout
++from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
+ from sglang.srt.utils import (
+     empty_context,
+     get_available_gpu_memory,
+@@ -1007,7 +1008,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                 num_tokens,
+                 not self.enable_prefill_cp and attn_tp_sharded,
+                 getattr(self, "_num_token_non_padded_key", None),
+-                _dp_tp_moe_masks_pad_rows(),
++                # the skip is a ROCm Muse Spark path (sglang.srt.utils.muse_spark_gate):
++                # every other server writes the count every replay, as before
++                _dp_tp_moe_masks_pad_rows() or not muse_spark_rocm_paths(),
+                 lambda buf, n: compute_local_num_token_non_padded(
+                     global_num_token_non_padded=buf, num_tokens_per_dp=n, sharded=True
+                 ),
+diff --git a/sglang/srt/speculative/dflash_worker_v2.py b/sglang/srt/speculative/dflash_worker_v2.py
+index 1abfaa53..178fde0e 100644
+--- a/sglang/srt/speculative/dflash_worker_v2.py
++++ b/sglang/srt/speculative/dflash_worker_v2.py
+@@ -113,6 +113,7 @@ from sglang.srt.speculative.spec_utils import (
+     draft_tp_context,
+     sample_simulated_acc_len,
+ )
++from sglang.srt.utils.muse_spark_gate import resolve_and_log
+ from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+ from sglang.srt.utils.common import async_h2d
+ from sglang.srt.model_executor.replay_inputs import copy_unless_aliased
+@@ -224,10 +225,11 @@ class _DflashDraftSampler:
+         self.out[:n].copy_(selected.view(-1))
+ 
+ 
+-def _commit_accept(candidates, accept_len, bonus_tokens):
++def _commit_accept(candidates, accept_len, bonus_tokens, fused: bool = False):
+     """The committed block: drafted tokens shifted left, the bonus at the accept
+-    boundary. Returns it with the commit lengths."""
+-    if candidates.is_cuda and candidates.dim() == 2:
++    boundary. Returns it with the commit lengths. ``fused``: the ROCm Muse Spark
++    one-launch kernel (sglang.srt.utils.muse_spark_gate)."""
++    if fused and candidates.is_cuda and candidates.dim() == 2:
+         # one launch instead of five (exact integer ops); host tensors keep the torch sequence below
+         log_active("DFlash fused commit_accept", candidates.shape[0])
+         return dflash_commit_accept(candidates, accept_len.view(-1), bonus_tokens.view(-1))
+@@ -602,6 +604,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+         self._draft_greedy_rank_index_buf: Optional[torch.Tensor] = None
+         self._draft_greedy_selected_ids_buf: Optional[torch.Tensor] = None
+         self._draft_greedy_index_cap: int = 0
++        # The ROCm Muse Spark paths (append graph, in-place verify inputs, fused commit, compact draft
++        # lengths, cached count tensor); every other server keeps the stock worker behaviour.
++        self._muse_spark_rocm_paths = resolve_and_log("DFlashWorkerV2")
+         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
+         self._fused_kv_helper: Optional[object] = None
+         if self._use_fused_kv_materialize:
+@@ -763,7 +768,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             self._draft_worker.init_cuda_graphs(
+                 capture_decode_cuda_graph=capture_decode_cuda_graph
+             )
+-            if capture_decode_cuda_graph:
++            if capture_decode_cuda_graph and self._muse_spark_rocm_paths:
+                 self._capture_append_graphs()
+ 
+     def _capture_append_graphs(self) -> None:
+@@ -1198,7 +1203,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+             self._fused_kv_helper = None
+ 
+     def _verify_graph_buffers(self):
+-        """The target decode graph runner's input buffers (int64 input_ids / positions), or None."""
++        """The target decode graph runner's input buffers (int64 input_ids / positions), or None (always None
++        off the ROCm Muse Spark paths: the worker keeps private buffers)."""
++        if not self._muse_spark_rocm_paths:
++            return None
+         runner = getattr(self.target_worker.model_runner, "decode_cuda_graph_runner", None)
+         rb = getattr(runner, "buffers", None)
+         if rb is None or getattr(rb, "input_ids", None) is None or getattr(rb, "positions", None) is None:
+@@ -2375,6 +2383,8 @@ class DFlashWorkerV2(BaseSpecWorker):
+     def _draft_num_token_non_padded(self, n: int) -> torch.Tensor:
+         """A cached 0-dim int32 count per draft token total (read-only for consumers), instead of a fresh
+         torch.full launch every cycle."""
++        if not self._muse_spark_rocm_paths:
++            return torch.full((), n, dtype=torch.int32, device=self.device)
+         cache = self.__dict__.setdefault("_ntnp_cache", {})
+         t = cache.get(n)
+         if t is None:
+@@ -2449,7 +2459,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+                         candidates.shape[0], sim_on,
+                     )
+             else:
+-                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++                out_tokens, commit_lens = _commit_accept(
++                    candidates, accept_len, bonus, self._muse_spark_rocm_paths
++                )
+                 sim_forced = forced
+         elif self._selector_sample is not None:
+             selector_candidate_ids, selector_q_rows = self._selector_sample
+@@ -2464,7 +2476,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+             sim_forced = self._tp_sync.sync_pair(
+                 SpecTpSyncSite.DFLASH_SELECTOR, accept_len, bonus, extra=self._sim_draw()
+             )
+-            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++            out_tokens, commit_lens = _commit_accept(
++                candidates, accept_len, bonus, self._muse_spark_rocm_paths
++            )
+         elif target_predict is None and (
+             not _is_all_greedy(sampling_info) and is_dflash_sampling_verify_available()
+         ):
+@@ -2478,7 +2492,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+             sim_forced = self._tp_sync.sync_pair(
+                 SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, accept_len, bonus, extra=self._sim_draw()
+             )
+-            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++            out_tokens, commit_lens = _commit_accept(
++                candidates, accept_len, bonus, self._muse_spark_rocm_paths
++            )
+         else:
+             # deferred_argmax reduces all-gathered row maxima, so its result is
+             # already identical on every rank; only a local argmax needs the sync.
+@@ -2518,14 +2534,16 @@ class DFlashWorkerV2(BaseSpecWorker):
+                         target_predict=target_predict,
+                     )
+                     out_tokens, commit_lens = _commit_accept(
+-                        candidates, accept_len, bonus
++                        candidates, accept_len, bonus, self._muse_spark_rocm_paths
+                     )
+             else:
+                 accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
+                     candidates=candidates,
+                     target_predict=target_predict,
+                 )
+-                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++                out_tokens, commit_lens = _commit_accept(
++                    candidates, accept_len, bonus, self._muse_spark_rocm_paths
++                )
+             draw = self._sim_draw()
+             if draw is not None:  # rank 0's draw: one 1-element broadcast, only with simulation on
+                 sim_forced = torch.full((1,), draw, dtype=torch.int64, device=candidates.device)
+@@ -2913,7 +2931,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+         seq_lens_cpu = self._draft_seq_lens_cpu_buf[:bs]
+         if self.use_compact_draft_cache:
+             # Rebuild the draft-local sliding-window view from committed target state.
+-            if prefix_lens.is_cuda:
++            if prefix_lens.is_cuda and self._muse_spark_rocm_paths:
+                 # One launch for the compact lengths and suffix starts.
+                 log_active("DFlash compact draft lens", int(prefix_lens.shape[0]))
+                 draft_prefix_lens, suffix_start = compact_draft_lens(
+diff --git a/sglang/srt/utils/muse_spark_gate.py b/sglang/srt/utils/muse_spark_gate.py
+new file mode 100644
+index 00000000..a1d9ffc6
+--- /dev/null
++++ b/sglang/srt/utils/muse_spark_gate.py
+@@ -0,0 +1,31 @@
++"""Scope of the ROCm Muse Spark serving paths.
++
++The fast paths added for Muse Spark on MI355X (fused kernels, collectives, the THP host pool, scheduler and
++tokenizer defaults) run only when ``SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS`` is on. The Muse Spark resolution hook
++(``sglang.srt.arg_groups.muse_spark_hook.apply_muse_spark_env_defaults``) sets it for
++MuseSparkForConditionalGeneration on ROCm before any worker process starts, so every process of such a server
++sees it; every other model and platform keeps the stock behaviour. An explicit environment value wins.
++"""
++
++from sglang.srt.environ import envs
++
++
++def muse_spark_rocm_paths() -> bool:
++    """True when the ROCm Muse Spark serving paths are enabled for this server."""
++    return bool(envs.SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS.get())
++
++
++def resolve_and_log(where: str) -> bool:
++    """``muse_spark_rocm_paths()`` for an init-time decision, plus ONE INFO line per process and ``where`` stating
++    how the gate resolved (each TP rank logs under its own prefix). Init-time only: no per-step cost."""
++    from sglang.srt.utils.active_log import log_once
++
++    on = muse_spark_rocm_paths()
++    log_once(
++        ("muse_spark_rocm_paths", where),
++        "ROCm Muse Spark paths %s in %s (SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS=%s)",
++        "ON" if on else "OFF",
++        where,
++        on,
++    )
++    return on
+diff --git a/sglang/srt/utils/weight_checker.py b/sglang/srt/utils/weight_checker.py
+index 0fdacbca..c8b9b94d 100644
+--- a/sglang/srt/utils/weight_checker.py
++++ b/sglang/srt/utils/weight_checker.py
+@@ -95,7 +95,7 @@ class _ArenaAllocator:
+     """Bump-allocates aligned views out of one mmap arena, so the whole snapshot is one munmap."""
+ 
+     def __init__(self, total_bytes: int, align: int):
+-        self.arena = alloc_mmap((max(total_bytes, align),), torch.uint8)
++        self.arena = alloc_mmap((max(total_bytes, align),), torch.uint8, will_register=False)
+         self._align = align
+         self._pointer = 0
+ 
+diff --git a/test/registered/hicache/test_hicache_backstop_stream_ordered.py b/test/registered/hicache/test_hicache_backstop_stream_ordered.py
+index 14ecee96..6e61af9d 100644
+--- a/test/registered/hicache/test_hicache_backstop_stream_ordered.py
++++ b/test/registered/hicache/test_hicache_backstop_stream_ordered.py
+@@ -11,6 +11,10 @@
+ One GPU: python3 -m pytest -q test/registered/hicache/test_hicache_backstop_stream_ordered.py
+ """
+ 
++import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ import types
+ 
+ import pytest
+diff --git a/test/registered/hicache/test_hicache_backup_agree.py b/test/registered/hicache/test_hicache_backup_agree.py
+index 3e6ee156..1691ac69 100644
+--- a/test/registered/hicache/test_hicache_backup_agree.py
++++ b/test/registered/hicache/test_hicache_backup_agree.py
+@@ -18,6 +18,8 @@ After every step the lagged sync's issue decisions and the blocking MIN stay ali
+ import datetime
+ import json
+ import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
+ import tempfile
+ import unittest
+ 
+diff --git a/test/registered/hicache/test_hicache_evict_backstop.py b/test/registered/hicache/test_hicache_evict_backstop.py
+index 837c3efc..8178db58 100644
+--- a/test/registered/hicache/test_hicache_evict_backstop.py
++++ b/test/registered/hicache/test_hicache_evict_backstop.py
+@@ -10,6 +10,10 @@ environment switch: setting the retired variable changes nothing.
+ One GPU (no kernels; the sglang.srt imports need a device): python3 -m pytest -q test/registered/hicache/test_hicache_evict_backstop.py
+ """
+ 
++import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ import sys
+ import pytest
+ import torch
+diff --git a/test/registered/hicache/test_hicache_tp_agree.py b/test/registered/hicache/test_hicache_tp_agree.py
+index c131c6e4..ecd59aa2 100644
+--- a/test/registered/hicache/test_hicache_tp_agree.py
++++ b/test/registered/hicache/test_hicache_tp_agree.py
+@@ -10,6 +10,8 @@ One GPU visible (gloo collectives, no kernels; the sglang.srt imports need a dev
+ 
+ import multiprocessing as mp
+ import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
+ import socket
+ import sys
+ 
+diff --git a/test/registered/hicache/test_hicache_tp_agree_urc.py b/test/registered/hicache/test_hicache_tp_agree_urc.py
+index adae3b1e..7b2d25d1 100644
+--- a/test/registered/hicache/test_hicache_tp_agree_urc.py
++++ b/test/registered/hicache/test_hicache_tp_agree_urc.py
+@@ -22,6 +22,8 @@ After every case a blocking MIN of [case, rank] must come back [case, 0] on ever
+ import datetime
+ import json
+ import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
+ import tempfile
+ import time
+ import unittest
+diff --git a/test/registered/hicache/test_unified_cache_no_hicache_evict.py b/test/registered/hicache/test_unified_cache_no_hicache_evict.py
+index dfe0ef5a..9da5774c 100644
+--- a/test/registered/hicache/test_unified_cache_no_hicache_evict.py
++++ b/test/registered/hicache/test_unified_cache_no_hicache_evict.py
+@@ -10,6 +10,8 @@ One GPU (no kernels; the sglang.srt imports need a device): python3 -m pytest -q
+ """
+ 
+ import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
+ import sys
+ 
+ import pytest
+diff --git a/test/registered/kernels/benchmark/muse_spark/bench_prefix_valid_fp8_commit.py b/test/registered/kernels/benchmark/muse_spark/bench_prefix_valid_fp8_commit.py
+index d97a9802..65c451ea 100644
+--- a/test/registered/kernels/benchmark/muse_spark/bench_prefix_valid_fp8_commit.py
++++ b/test/registered/kernels/benchmark/muse_spark/bench_prefix_valid_fp8_commit.py
+@@ -4,6 +4,10 @@ fused quantize+store kernel with no scale against the eager fallback (saturate a
+ usage: python sglang/kernels/jit/benchmark/bench_prefix_valid_fp8_commit.py
+ """
+ 
++import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ import torch
+ 
+ from sglang.kernels.ops.quantization.fp8_kernel import saturate_to_fp8_range
+diff --git a/test/registered/kernels/ops/communication/test_aiter_registered_input.py b/test/registered/kernels/ops/communication/test_aiter_registered_input.py
+index 530e46c6..8c4a653d 100644
+--- a/test/registered/kernels/ops/communication/test_aiter_registered_input.py
++++ b/test/registered/kernels/ops/communication/test_aiter_registered_input.py
+@@ -12,6 +12,10 @@ The 8-rank byte equality of the collectives (pool-written vs copied-in input) is
+ python3 -m pytest -q test/registered/kernels/ops/communication/test_aiter_registered_input.py
+ """
+ 
++import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ import pytest
+ import torch
+ 
+diff --git a/test/registered/kernels/ops/muse_spark/test_dflash_deferred_topk_gate.py b/test/registered/kernels/ops/muse_spark/test_dflash_deferred_topk_gate.py
+index 070c115f..49467a02 100644
+--- a/test/registered/kernels/ops/muse_spark/test_dflash_deferred_topk_gate.py
++++ b/test/registered/kernels/ops/muse_spark/test_dflash_deferred_topk_gate.py
+@@ -3,6 +3,10 @@ facts identical on every TP rank, so all ranks issue the same collective. With a
+ shard), every rank -- the full shards included -- must take the torch front; with no padding (Muse Spark's
+ 202048 = 8 x 25256) every rank takes the fused path at k = 64. One GPU, a stand-in TP group that records the gathered
+ payload width per rank (the multi-rank numerics are test_dflash_deferred_topk_multi_gpu.py)."""
++import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ import types
+ 
+ import pytest
+diff --git a/test/registered/kernels/ops/muse_spark/test_fused_kv_store_fp8.py b/test/registered/kernels/ops/muse_spark/test_fused_kv_store_fp8.py
+index b037871f..aeea0a69 100644
+--- a/test/registered/kernels/ops/muse_spark/test_fused_kv_store_fp8.py
++++ b/test/registered/kernels/ops/muse_spark/test_fused_kv_store_fp8.py
+@@ -7,6 +7,10 @@ length must stay untouched. Scale modes: none, host scalar, device tensor; rotar
+ cache in fp32 and bf16.
+ """
+ 
++import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ import pytest
+ import torch
+ 
+diff --git a/test/registered/kernels/ops/muse_spark/test_int_custom_allgather_multi_gpu.py b/test/registered/kernels/ops/muse_spark/test_int_custom_allgather_multi_gpu.py
+index e1e4f080..7fd3cae0 100644
+--- a/test/registered/kernels/ops/muse_spark/test_int_custom_allgather_multi_gpu.py
++++ b/test/registered/kernels/ops/muse_spark/test_int_custom_allgather_multi_gpu.py
+@@ -14,6 +14,8 @@ Exit status nonzero on any mismatch.
+ """
+ 
+ import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
+ import subprocess
+ import sys
+ 
+diff --git a/test/registered/kernels/ops/muse_spark/test_prefix_valid_fp8_noscale.py b/test/registered/kernels/ops/muse_spark/test_prefix_valid_fp8_noscale.py
+index c4b2bb38..096363be 100644
+--- a/test/registered/kernels/ops/muse_spark/test_prefix_valid_fp8_noscale.py
++++ b/test/registered/kernels/ops/muse_spark/test_prefix_valid_fp8_noscale.py
+@@ -2,6 +2,10 @@
+ same cache bytes as the eager fallback (saturate, cast, tiled store), including out-of-range values, NaN, signed
+ zeros and FP8 subnormals, and must leave rows past each request's commit length untouched."""
+ 
++import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ import pytest
+ import torch
+ 
+diff --git a/test/registered/kernels/ops/muse_spark/test_spec_tp_sync_pair_multi_gpu.py b/test/registered/kernels/ops/muse_spark/test_spec_tp_sync_pair_multi_gpu.py
+index a14a32d0..2e4115bd 100644
+--- a/test/registered/kernels/ops/muse_spark/test_spec_tp_sync_pair_multi_gpu.py
++++ b/test/registered/kernels/ops/muse_spark/test_spec_tp_sync_pair_multi_gpu.py
+@@ -17,6 +17,8 @@ Exit status nonzero on any mismatch.
+ """
+ 
+ import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
+ import random
+ import sys
+ 
+diff --git a/test/registered/mem_cache/test_thp_alloc_mmap.py b/test/registered/mem_cache/test_thp_alloc_mmap.py
+index e0a45784..fad031bc 100644
+--- a/test/registered/mem_cache/test_thp_alloc_mmap.py
++++ b/test/registered/mem_cache/test_thp_alloc_mmap.py
+@@ -5,6 +5,8 @@ pre-faulted, with plain mode untouched. CPU-only.
+   python3 -m pytest test/registered/mem_cache/test_thp_alloc_mmap.py -v   (from work/)
+ """
+ import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
+ import sys
+ 
+ import pytest
+diff --git a/test/registered/misc/test_muse_spark_rocm_scope.py b/test/registered/misc/test_muse_spark_rocm_scope.py
+new file mode 100644
+index 00000000..1bd4b71c
+--- /dev/null
++++ b/test/registered/misc/test_muse_spark_rocm_scope.py
+@@ -0,0 +1,204 @@
++"""The ROCm Muse Spark serving paths stay off for every other model and platform (review items B1-B3, M6).
++
++The fast paths added for Muse Spark on MI355X run only when SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS is on
++(sglang.srt.utils.muse_spark_gate), and only the Muse Spark resolution hook turns it on, for
++MuseSparkForConditionalGeneration on ROCm. The THP host-pool default is the one platform-scoped exception (ROCm
++alone: a driver property, not model behaviour). These tests run at import / dispatch level and need no GPU:
++- the gate is off by default and the hook sets it only for Muse Spark on ROCm;
++- with the gate off, every gated decision takes the stock (seed) branch;
++- a source check pins each gated site to the gate, so a later edit cannot silently re-widen one.
++"""
++
++import os
++import pathlib
++from types import SimpleNamespace
++
++import pytest
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++GATE_ENV = "SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS"
++_SGLANG = pathlib.Path(__import__("importlib").util.find_spec("sglang").submodule_search_locations[0])
++
++
++@pytest.fixture
++def clean_env(monkeypatch):
++    """Snapshot / restore the environment (the hook writes its defaults into os.environ)."""
++    saved = dict(os.environ)
++    monkeypatch.delenv(GATE_ENV, raising=False)
++    yield monkeypatch
++    os.environ.clear()
++    os.environ.update(saved)
++
++
++def test_gate_default_off(clean_env):
++    from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
++
++    assert muse_spark_rocm_paths() is False
++    clean_env.setenv(GATE_ENV, "1")
++    assert muse_spark_rocm_paths() is True
++
++
++def test_gate_resolution_logged_once_per_site(clean_env, caplog):
++    """The re-gate reads the gate's resolution from the served log of every rank: one line per process and site."""
++    import logging
++
++    from sglang.srt.utils import active_log
++    from sglang.srt.utils.muse_spark_gate import resolve_and_log
++
++    clean_env.setattr(active_log, "_seen", set())
++    with caplog.at_level(logging.INFO, logger=active_log.logger.name):
++        assert resolve_and_log("SiteA") is False
++        clean_env.setenv(GATE_ENV, "1")
++        assert resolve_and_log("SiteB") is True
++        assert resolve_and_log("SiteB") is True
++    lines = [r.getMessage() for r in caplog.records]
++    assert lines == [
++        "ROCm Muse Spark paths OFF in SiteA (SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS=False)",
++        "ROCm Muse Spark paths ON in SiteB (SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS=True)",
++    ]
++
++
++@pytest.mark.parametrize(
++    "arch, rocm, expect",
++    [
++        ("MuseSparkForConditionalGeneration", True, True),
++        ("MuseSparkForConditionalGeneration", False, False),  # CUDA: stock paths
++        ("LlamaForCausalLM", True, False),  # another model on ROCm: stock paths
++        ("LlamaForCausalLM", False, False),
++    ],
++)
++def test_hook_sets_gate_only_for_muse_spark_on_rocm(clean_env, arch, rocm, expect):
++    from sglang.srt.arg_groups import muse_spark_hook as hook
++    from sglang.srt.utils.muse_spark_gate import muse_spark_rocm_paths
++
++    cfg = SimpleNamespace(
++        model_path="model",
++        trust_remote_code=False,
++        revision=None,
++        model_config_parser=None,
++        quantization=None,
++    )
++    clean_env.setattr(hook, "resolving_view", lambda server_args: cfg)
++    clean_env.setattr(hook, "parse_connector_type", lambda path: None)
++    clean_env.setattr(hook, "get_config", lambda *a, **k: SimpleNamespace(architectures=[arch]))
++    clean_env.setattr(hook, "_is_rocm", lambda: rocm)
++    hook.apply_muse_spark_env_defaults(object())
++    assert muse_spark_rocm_paths() is expect
++
++
++def test_request_broadcast_stays_gloo_off_muse(clean_env):
++    from sglang.srt.managers.scheduler_components.request_receiver import (
++        _use_mq_request_broadcast,
++    )
++
++    tp_group = SimpleNamespace(mq_broadcaster=SimpleNamespace(n_remote_reader=0))
++    assert _use_mq_request_broadcast(tp_group, pp_size=1) is False
++    clean_env.setenv(GATE_ENV, "1")
++    assert _use_mq_request_broadcast(tp_group, pp_size=1) is True
++    assert _use_mq_request_broadcast(tp_group, pp_size=2) is False
++    assert _use_mq_request_broadcast(SimpleNamespace(mq_broadcaster=None), pp_size=1) is False
++
++
++def test_chat_prompt_text_stock_off_muse(clean_env):
++    from sglang.srt.entrypoints.openai.serving_chat import _needs_prompt_text
++
++    # stock: every request of a multimodal server is rendered to text
++    assert _needs_prompt_text(True, None, None, None) is True
++    assert _needs_prompt_text(False, ["img"], None, None) is False
++    clean_env.setenv(GATE_ENV, "1")
++    assert _needs_prompt_text(True, None, None, None) is False
++    assert _needs_prompt_text(True, ["img"], None, None) is True
++
++
++@pytest.mark.parametrize(
++    "rocm, capable, env, expect",
++    [
++        (False, True, None, ""),  # CUDA keeps the stock MAP_SHARED + MAP_POPULATE pool
++        (True, True, None, "THP"),
++        (True, False, None, ""),
++        (False, True, "THP", "THP"),  # explicit opt-in works everywhere
++        (True, True, "OFF", ""),  # explicit opt-out works on ROCm
++        (False, True, "2MB", "2MB"),
++    ],
++)
++def test_host_pool_default_resolution(clean_env, rocm, capable, env, expect):
++    import sglang.srt.utils as sgl_utils
++    from sglang.srt.mem_cache.storage.mmap import mmap_allocator as ma
++
++    clean_env.setattr(sgl_utils, "is_hip", lambda: rocm)
++    clean_env.setattr(ma, "_probe_thp_capability", lambda: capable)
++    if env is None:
++        clean_env.delenv("SGLANG_HUGEPAGE_SIZE", raising=False)
++    else:
++        clean_env.setenv("SGLANG_HUGEPAGE_SIZE", env)
++    assert ma._resolve_hugepage_size() == expect
++
++
++def test_hicache_agreement_stock_off_muse(clean_env):
++    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
++
++    cache = object.__new__(UnifiedRadixCache)
++    cache.tp_world_size, cache.pp_size, cache.host_memory_mode = 8, 1, "normal"
++
++    def _no_collective(*a, **k):
++        raise AssertionError("the stock path issues no agreement collective")
++
++    cache._all_reduce = _no_collective
++    assert cache._hicache_tp_agree(True) is True
++    assert cache._hicache_tp_agree(False) is False
++    clean_env.setenv(GATE_ENV, "1")
++    with pytest.raises(AssertionError):
++        cache._hicache_tp_agree(True)
++
++
++def test_hicache_lagged_ready_sync_stock_off_muse(clean_env):
++    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
++
++    cache = object.__new__(UnifiedRadixCache)
++    cache.cache_controller, cache.enable_storage, cache.linker, cache.pp_size = object(), False, None, 1
++    assert cache._make_lagged_ready_sync() is None
++
++
++def test_fused_fp8_kv_store_declines_off_muse(clean_env):
++    import torch
++
++    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
++
++    pool = object.__new__(MHATokenToKVPool)
++    rows = torch.zeros(2, 4, dtype=torch.bfloat16)
++    # declines before reading any pool state: the caller then runs the stock set_kv_buffer
++    assert pool.set_kv_buffer_fused_fp8(SimpleNamespace(), None, rows, rows, None, None) is False
++
++
++# Each gated site, as source text: (file under sglang/, required snippet).
++_GATED_SITES = [
++    ("srt/layers/attention/triton_backend.py", "if self.muse_spark_rocm_paths:\n            # All CSR offsets"),
++    ("srt/layers/attention/triton_backend.py", "self.muse_spark_rocm_paths and not self.enable_deterministic"),
++    ("srt/layers/attention/triton_backend.py", "and self.muse_spark_rocm_paths\n                    and hasattr(self.token_to_kv_pool, \"set_kv_buffer_fused_fp8\")"),
++    ("srt/mem_cache/memory_pool.py", "if not (\n            muse_spark_rocm_paths()\n            and self.dtype == fp8_dtype"),
++    ("srt/mem_cache/memory_pool.py", "(fused_k_scale is not None or (unscaled_ok and k_scale is None))"),
++    ("srt/mem_cache/memory_pool.py", "not muse_spark_rocm_paths()\n            or self.dtype != fp8_dtype"),
++    ("srt/speculative/dflash_worker_v2.py", "if capture_decode_cuda_graph and self._muse_spark_rocm_paths:"),
++    ("srt/speculative/dflash_worker_v2.py", "if not self._muse_spark_rocm_paths:\n            return None"),
++    ("srt/speculative/dflash_worker_v2.py", "if prefix_lens.is_cuda and self._muse_spark_rocm_paths:"),
++    ("srt/speculative/dflash_worker_v2.py", "if fused and candidates.is_cuda and candidates.dim() == 2:"),
++    ("srt/model_executor/runner/decode_cuda_graph_runner.py", "_dp_tp_moe_masks_pad_rows() or not muse_spark_rocm_paths(),"),
++    ("srt/managers/tokenizer_manager.py", "if muse_spark_rocm_paths():\n                    _apply_mm_tokenizer_env_defaults()\n                else:\n                    os.environ[\"TOKENIZERS_PARALLELISM\"] = \"false\""),
++    ("srt/layers/quantization/unquant.py", "and muse_spark_rocm_paths()\n            ):\n                # ROCm Muse Spark: replay the aiter dispatch"),
++    ("srt/distributed/parallel_state.py", "and input.dtype in (torch.int64, torch.int32)\n            and muse_spark_rocm_paths()"),
++    ("srt/mem_cache/unified_radix_cache.py", "or not muse_spark_rocm_paths()\n        ):\n            return None"),
++    ("srt/mem_cache/unified_radix_cache.py", "self.evict_backstop = muse_spark_rocm_paths() and evict_backstop_for_policy("),
++    # Gate-resolution and engagement lines the re-gate reads from the served log.
++    ("srt/layers/attention/triton_backend.py", 'self.muse_spark_rocm_paths = resolve_and_log("TritonAttnBackend")'),
++    ("srt/layers/attention/triton_backend.py", 'log_active("Triton target-verify window-only fill (full-context gather skipped)", bs)'),
++    ("srt/speculative/dflash_worker_v2.py", 'self._muse_spark_rocm_paths = resolve_and_log("DFlashWorkerV2")'),
++    ("srt/mem_cache/memory_pool.py", 'log_active("fused FP8 KV store (scale+quantize+store in one kernel)", int(loc.numel()))'),
++]
++
++
++@pytest.mark.parametrize("rel, snippet", _GATED_SITES)
++def test_gated_site_source(rel, snippet):
++    assert snippet in (_SGLANG / rel).read_text(), f"{rel}: gated site changed: {snippet!r}"
+diff --git a/test/registered/scheduler/test_request_broadcast_shm.py b/test/registered/scheduler/test_request_broadcast_shm.py
+index 7f6583c2..9b0e1fa7 100644
+--- a/test/registered/scheduler/test_request_broadcast_shm.py
++++ b/test/registered/scheduler/test_request_broadcast_shm.py
+@@ -13,6 +13,8 @@ CPU only: python3 -m pytest -q test/registered/scheduler/test_request_broadcast_
+ 
+ import inspect
+ import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
+ import pickle
+ 
+ import pytest
+diff --git a/test/registered/spec/dflash/test_dflash_greedy_deferred_argmax.py b/test/registered/spec/dflash/test_dflash_greedy_deferred_argmax.py
+index 814f3dbf..78dd809e 100644
+--- a/test/registered/spec/dflash/test_dflash_greedy_deferred_argmax.py
++++ b/test/registered/spec/dflash/test_dflash_greedy_deferred_argmax.py
+@@ -16,6 +16,10 @@ row's largest values (they must be ignored).
+ python3 -m pytest -q test/registered/spec/dflash/test_dflash_greedy_deferred_argmax.py
+ """
+ 
++import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ from types import SimpleNamespace
+ 
+ import pytest
+diff --git a/test/registered/spec/dflash/test_spec_tp_sync_packed.py b/test/registered/spec/dflash/test_spec_tp_sync_packed.py
+index 15e0a3b3..88cfdabe 100644
+--- a/test/registered/spec/dflash/test_spec_tp_sync_packed.py
++++ b/test/registered/spec/dflash/test_spec_tp_sync_packed.py
+@@ -1,6 +1,10 @@
+ """SpecTpSync.sync_pair (CPU): the packed int64 all-gather hands every rank rank 0's (accept_len, bonus) bit for bit,
+ in the served dtypes, and the default path is exactly the two broadcasts in the old order."""
+ 
++import os
++
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ import pytest
+ import torch
+ 

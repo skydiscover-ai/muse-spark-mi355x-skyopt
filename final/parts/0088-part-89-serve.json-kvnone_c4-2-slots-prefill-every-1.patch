@@ -1,0 +1,29 @@
+From 4642dd65260650ff3839e652789f6e11aed8e1ec Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:36 +0000
+Subject: [PATCH 088/103] part 89: serve.json kvnone_c4: 2 slots, prefill
+ every 128, stream-interval 40 with incremental streaming output
+
+Settings only (serve.json cell), exactly as measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index 538d9924..5f10a46e 100644
+--- a/serve.json
++++ b/serve.json
+@@ -59,8 +59,9 @@
+       "prefill-decode-interval": "128",
+       "swa-full-tokens-ratio": "0.3",
+       "schedule-policy": "shortest-prefill-first",
+-      "stream-interval": "20",
+-      "spec-collective-swap": true
++      "stream-interval": "40",
++      "spec-collective-swap": true,
++      "incremental-streaming-output": true
+     },
+     "env": {
+       "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"

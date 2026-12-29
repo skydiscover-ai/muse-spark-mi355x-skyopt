@@ -1,0 +1,308 @@
+From 0d11b14c7c6e0b00645acb30e0df2c3689fe0153 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:52 +0000
+Subject: [PATCH 053/103] part 54: custom Ulysses all-to-all through the
+ aiter registered pool, plus copy folds
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../jit/csrc/muse_spark/ulysses_a2a_hip.cuh   | 114 ++++++++++++++++++
+ sglang/kernels/ops/muse_spark/ulysses_a2a.py  |  76 ++++++++++++
+ .../srt/rocm_muse_spark/sequence_parallel.py  |  55 +++++++--
+ 3 files changed, 235 insertions(+), 10 deletions(-)
+ create mode 100644 sglang/kernels/jit/csrc/muse_spark/ulysses_a2a_hip.cuh
+ create mode 100644 sglang/kernels/ops/muse_spark/ulysses_a2a.py
+
+diff --git a/sglang/kernels/jit/csrc/muse_spark/ulysses_a2a_hip.cuh b/sglang/kernels/jit/csrc/muse_spark/ulysses_a2a_hip.cuh
+new file mode 100644
+index 00000000..cb51d284
+--- /dev/null
++++ b/sglang/kernels/jit/csrc/muse_spark/ulysses_a2a_hip.cuh
+@@ -0,0 +1,114 @@
++// Muse Spark sequence-parallel prefill: the Ulysses all-to-all on AITER's custom all-reduce transport (registered
++// input pool, signals), in place of an RCCL all_to_all_single plus the layout copies around it. Each rank's send data
++// sits in its own registered pool (from its pool base); the chunk for rank d is `rows` rows of `width` bytes, row i at
++// byte d * src_dstride + i * src_rstride. One launch waits for every rank (AITER's start_sync), reads from every peer p
++// the chunk p holds for this rank and writes its row i to out + p * dst_pstride + i * dst_rstride, then ends on
++// AITER's final barrier, so no rank refills its pool while a peer still reads it. Only bytes move: the output is
++// bitwise the RCCL all-to-all's followed by the same layout copies.
++#pragma once
++
++#ifndef USE_ROCM
++#error "ulysses_a2a_hip.cuh runs on AITER's ROCm custom all-reduce"
++#endif
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/utils.cuh>
++
++#include <dlpack/dlpack.h>
++#include <hip/hip_runtime.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++#include <custom_all_reduce.cuh>  // AITER csrc/include: RankData, RankSignals, Signal, start_sync, end_sync
++
++namespace sglang {
++namespace ulysses_a2a_hip {
++
++constexpr int kWorld = 8;
++constexpr int kThreads = 512;                  // 64 threads per peer
++constexpr int kPerPeer = kThreads / kWorld;
++constexpr int kMaxBlocks = aiter::kMaxBlocks;  // AITER's per-block signal slots
++constexpr int kUnroll = 4;                     // 16-byte peer loads in flight per thread
++
++typedef uint32_t v4u __attribute__((ext_vector_type(4)));
++
++struct Layout {
++  int rows;
++  int width16;     // row bytes / 16
++  int src_dstride; // bytes
++  int src_rstride; // bytes
++  int64_t dst_pstride;  // bytes
++  int64_t dst_rstride;  // bytes
++};
++
++// Thread group g = threadIdx.x / 64 copies from peer g; packet k of a chunk is row k / width16, bytes 16 (k % width16).
++__global__ void __launch_bounds__(kThreads, 1) a2a_kernel(
++    aiter::RankData* peers, aiter::RankSignals sg, aiter::Signal* self_sg, char* __restrict__ out, int rank,
++    Layout l) {
++  const int g = threadIdx.x / kPerPeer;
++  // peer bytes are read with system-scope loads (sc0 sc1): a plain load may hit a stale line of an earlier call in
++  // this GPU's caches
++  const auto src = __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(peers->ptrs[g]), 0, 0x7fffffff, 0x00020000);
++  const int src0 = rank * l.src_dstride;
++  char* dst0 = out + g * l.dst_pstride;
++  const int n = l.rows * l.width16;
++  const auto load = [&](int k) {
++    const int i = k / l.width16, b = k - i * l.width16;
++    return __builtin_amdgcn_raw_buffer_load_b128(src, src0 + i * l.src_rstride + b * 16, 0, 17);
++  };
++  const auto store = [&](int k, v4u v) {
++    const int i = k / l.width16, b = k - i * l.width16;
++    *reinterpret_cast<v4u*>(dst0 + i * l.dst_rstride + b * 16) = v;
++  };
++  aiter::start_sync<kWorld>(sg, self_sg, rank);
++  const int stride = gridDim.x * kPerPeer;
++  int k = blockIdx.x * kPerPeer + threadIdx.x % kPerPeer;
++  for (; k + (kUnroll - 1) * stride < n; k += kUnroll * stride) {
++    v4u v[kUnroll];
++#pragma unroll
++    for (int u = 0; u < kUnroll; ++u) v[u] = load(k + u * stride);
++#pragma unroll
++    for (int u = 0; u < kUnroll; ++u) store(k + u * stride, v[u]);
++  }
++  for (; k < n; k += stride) store(k, load(k));
++  aiter::end_sync<kWorld, true>(sg, self_sg, rank);
++}
++
++struct A2AEntry {
++  // comm: AITER's CustomAllreduce*; values: its registered input pool's base (this rank's send data, laid out as
++  // above); out: the receive tensor's bytes (a contiguous tensor viewed as uint8; the layout addresses them); blocks: grid size
++  // (<= AITER's signal slots).
++  static void run(int64_t comm, int64_t values, const tvm::ffi::TensorView out, int64_t rows, int64_t width,
++                  int64_t src_dstride, int64_t src_rstride, int64_t dst_pstride, int64_t dst_rstride, int64_t blocks) {
++    using namespace host;
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++    auto N = SymbolicSize{"bytes"};
++    TensorMatcher({N}).with_dtype<uint8_t>().with_device(device).verify(out);
++    const int64_t out_bytes = N.unwrap();
++    RuntimeCheck(rows >= 1 && width >= 16 && width % 16 == 0, "ulysses a2a: rows of 16-byte multiples");
++    RuntimeCheck(src_dstride % 16 == 0 && src_rstride % 16 == 0 && dst_pstride % 16 == 0 && dst_rstride % 16 == 0,
++                 "ulysses a2a: 16-byte aligned strides");
++    RuntimeCheck(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0, "ulysses a2a: output must be 16-byte aligned");
++    // the farthest bytes either side touches
++    const int64_t src_end = (kWorld - 1) * src_dstride + (rows - 1) * src_rstride + width;
++    const int64_t dst_end = (kWorld - 1) * dst_pstride + (rows - 1) * dst_rstride + width;
++    RuntimeCheck(src_end <= INT32_MAX && rows * (width / 16) <= INT32_MAX, "ulysses a2a: 32-bit buffer offsets");
++    RuntimeCheck(dst_end <= out_bytes, "ulysses a2a: layout past the output");
++    RuntimeCheck(blocks >= 1 && blocks <= kMaxBlocks, "ulysses a2a: 1..", kMaxBlocks, " blocks");
++    auto* communicator = reinterpret_cast<aiter::CustomAllreduce*>(comm);
++    RuntimeCheck(communicator->world_size_ == kWorld, "ulysses a2a requires TP", kWorld);
++    const auto stream = LaunchKernel::resolve_device(device.unwrap());
++    aiter::RankData* peers = communicator->get_buffer_RD(stream, reinterpret_cast<void*>(values));
++    const Layout l{static_cast<int>(rows), static_cast<int>(width / 16), static_cast<int>(src_dstride),
++                   static_cast<int>(src_rstride), dst_pstride, dst_rstride};
++    LaunchKernel(static_cast<int>(blocks), kThreads, stream)(
++        a2a_kernel, peers, communicator->sg_, communicator->self_sg_, static_cast<char*>(out.data_ptr()),
++        communicator->rank_, l);
++  }
++};
++
++}  // namespace ulysses_a2a_hip
++}  // namespace sglang
+diff --git a/sglang/kernels/ops/muse_spark/ulysses_a2a.py b/sglang/kernels/ops/muse_spark/ulysses_a2a.py
+new file mode 100644
+index 00000000..72c9bde8
+--- /dev/null
++++ b/sglang/kernels/ops/muse_spark/ulysses_a2a.py
+@@ -0,0 +1,76 @@
++"""Muse Spark Ulysses all-to-all on AITER's custom all-reduce transport (ulysses_a2a_hip.cuh). The send data sits at
++the base of AITER's registered input pool (``GroupCoordinator.ca_input_buffer``) in the layout its producer wrote, and
++one launch reads every peer's chunk for this rank straight from the peers' pools into the layout the consumer reads,
++so the copies around an ``all_to_all_single`` go away. Only bytes move: the result is bitwise the RCCL all-to-all's
++followed by those copies."""
++
++from __future__ import annotations
++
++import torch
++from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
++from aiter.jit.core import AITER_CSRC_DIR
++
++from sglang.kernels.jit.utils import cache_once, load_jit
++from sglang.srt.utils.active_log import log_once
++
++WORLD = 8
++# grid size (<= AITER's signal slots, kMaxBlocks): 40 blocks beat 80 at every Ulysses size (8 ranks, MI355X)
++BLOCKS = 40
++
++
++@cache_once
++def _module():
++    return load_jit(
++        "ulysses_a2a_hip",
++        cuda_files=["muse_spark/ulysses_a2a_hip.cuh"],
++        cuda_wrappers=[("a2a", "ulysses_a2a_hip::A2AEntry::run")],
++        extra_include_paths=[f"{AITER_CSRC_DIR}/include"],
++    )
++
++
++def prepare_ulysses_a2a() -> None:
++    """Build the kernel at model load, so nothing compiles while serving."""
++    _module()
++
++
++def ulysses_a2a_supported(communicator) -> bool:
++    """AITER's custom all-reduce (its registered input pool) on 8 ranks; anything else keeps RCCL."""
++    pool = getattr(communicator, "_pool", None)
++    return (
++        isinstance(communicator, CustomAllreduce)
++        and not getattr(communicator, "disabled", True)
++        and getattr(communicator, "world_size", 0) == WORLD
++        and pool is not None
++        and "input" in pool
++    )
++
++
++def ulysses_a2a(
++    communicator: CustomAllreduce,
++    send: torch.Tensor,
++    out: torch.Tensor,
++    rows: int,
++    width: int,
++    src_dstride: int,
++    src_rstride: int,
++    dst_pstride: int,
++    dst_rstride: int,
++) -> torch.Tensor:
++    """All-to-all from ``send`` (at the base of the communicator's registered pool) into ``out`` (contiguous): the
++    chunk for rank d is ``rows`` rows of ``width`` bytes, row i at byte d * src_dstride + i * src_rstride of ``send``;
++    the chunk from rank p lands with row i at byte p * dst_pstride + i * dst_rstride of ``out``."""
++    assert send.data_ptr() == communicator._pool["input"].data_ptr and out.is_contiguous()
++    log_once("ulysses_a2a", "Ulysses all-to-all ACTIVE via the aiter registered pool (%d x %d bytes per peer)", rows, width)
++    _module().a2a(
++        communicator._ptr,
++        communicator._pool["input"].data_ptr,
++        out.view(-1).view(torch.uint8),
++        rows,
++        width,
++        src_dstride,
++        src_rstride,
++        dst_pstride,
++        dst_rstride,
++        BLOCKS,
++    )
++    return out
+diff --git a/sglang/srt/rocm_muse_spark/sequence_parallel.py b/sglang/srt/rocm_muse_spark/sequence_parallel.py
+index 3ec8d826..2f9bcfae 100644
+--- a/sglang/srt/rocm_muse_spark/sequence_parallel.py
++++ b/sglang/srt/rocm_muse_spark/sequence_parallel.py
+@@ -22,6 +22,7 @@ import torch
+ import torch.distributed as dist
+ import torch.nn.functional as F
+ 
++from sglang.kernels.ops.muse_spark.ulysses_a2a import prepare_ulysses_a2a, ulysses_a2a, ulysses_a2a_supported
+ from sglang.srt.distributed import get_tp_group
+ from sglang.srt.environ import envs
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+@@ -99,6 +100,8 @@ def prepare_ulysses(attention) -> None:
+     attention.ulysses_o_weight = group.all_gather(
+         attention.o_proj.weight.data.contiguous(), dim=1
+     ).contiguous()
++    if ulysses_a2a_supported(group.ca_comm):
++        prepare_ulysses_a2a()
+ 
+ 
+ def _all_to_all(x: torch.Tensor, group) -> torch.Tensor:
+@@ -107,6 +110,46 @@ def _all_to_all(x: torch.Tensor, group) -> torch.Tensor:
+     return out
+ 
+ 
++def _pool_send(group, shape, dtype) -> torch.Tensor | None:
++    """A send buffer at the base of the aiter registered pool when the custom all-to-all can carry the exchange (the
++    same decision on every rank: same shape, same capture state), else None (RCCL)."""
++    return group.ca_input_buffer(shape, dtype) if ulysses_a2a_supported(group.ca_comm) else None
++
++
++def qkv_exchange(group, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    """[rows, hidden] token shard -> QKV/gate projection for every head -> all-to-all -> [world * rows, width]: every
++    token's q|k|v|gate of this rank's heads (source rank major)."""
++    world, rows = group.world_size, x.shape[0]
++    width = weight.shape[0] // world
++    send = _pool_send(group, (rows, weight.shape[0]), x.dtype)
++    if send is None:
++        qkv = F.linear(x, weight).view(rows, world, width)
++        return _all_to_all(qkv.transpose(0, 1).contiguous(), group).view(world * rows, width)
++    # the projection lands in the registered pool, where each peer reads its column block of every row
++    torch.matmul(x, weight.t(), out=send)
++    b = width * send.element_size()
++    out = torch.empty((world * rows, width), dtype=x.dtype, device=x.device)
++    return ulysses_a2a(group.ca_comm, send, out, rows, b, b, world * b, rows * b, b)
++
++
++def out_exchange(group, out: torch.Tensor, padded: int) -> torch.Tensor:
++    """[tokens, width] attention output of this rank's heads -> all-to-all -> [padded / world, world * width]: every
++    head of this rank's token shard (source rank major columns), the O projection's input."""
++    world, width = group.world_size, out.shape[1]
++    shard_rows = padded // world
++    send = _pool_send(group, (padded, width), out.dtype)
++    if send is None:
++        if out.shape[0] != padded:  # F.pad copies even with nothing to pad (e.g. every 16k chunk)
++            out = F.pad(out, (0, 0, 0, padded - out.shape[0]))
++        heads = _all_to_all(out.contiguous(), group).view(world, shard_rows, width).transpose(0, 1)
++        return heads.reshape(shard_rows, world * width)
++    send[: out.shape[0]].copy_(out)
++    send[out.shape[0] :].zero_()
++    b = width * send.element_size()
++    heads = torch.empty((shard_rows, world * width), dtype=out.dtype, device=out.device)
++    return ulysses_a2a(group.ca_comm, send, heads, shard_rows, b, shard_rows * b, b, b, world * b)
++
++
+ def ulysses_attention(
+     attention,
+     x: torch.Tensor,
+@@ -116,10 +159,7 @@ def ulysses_attention(
+ ) -> torch.Tensor:
+     """Attention block for this rank's token shard ``x`` [padded / world, hidden]; returns its output rows."""
+     group = get_tp_group()
+-    world, rows = group.world_size, x.shape[0]
+-    # [rows, hidden] shard -> all-to-all -> [world * rows, q|k|v|gate of this rank's heads]
+-    qkv = F.linear(x, attention.ulysses_qkv_weight).view(rows, world, -1)
+-    qkv = _all_to_all(qkv.transpose(0, 1).contiguous(), group).view(world * rows, -1)
++    qkv = qkv_exchange(group, x, attention.ulysses_qkv_weight)
+     q, k, v, o_gate = qkv[: sp.num_tokens].split(
+         [attention.q_size, attention.kv_size, attention.kv_size, attention.q_size],
+         dim=-1,
+@@ -128,9 +168,4 @@ def ulysses_attention(
+     out = attention.attn(q, k, v, forward_batch, save_kv_cache=not kv_written)
+     out = attention._fused_o_norm_gate.forward(out, o_gate)
+     # [tokens, this rank's heads] -> all-to-all -> full O projection of this rank's token shard
+-    if out.shape[0] != sp.padded:  # F.pad copies even with nothing to pad (e.g. every 16k chunk)
+-        out = F.pad(out, (0, 0, 0, sp.padded - out.shape[0]))
+-    out = out.contiguous()
+-    shard_rows = sp.padded // world
+-    heads = _all_to_all(out, group).view(world, shard_rows, -1).transpose(0, 1)
+-    return F.linear(heads.reshape(shard_rows, -1), attention.ulysses_o_weight)
++    return F.linear(out_exchange(group, out, sp.padded), attention.ulysses_o_weight)

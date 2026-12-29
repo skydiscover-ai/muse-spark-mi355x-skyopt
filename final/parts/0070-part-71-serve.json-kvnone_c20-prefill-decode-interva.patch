@@ -1,0 +1,57 @@
+From 8b2172d42db6ce3ae3f19d6f3998751bc3c255c0 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:55 +0000
+Subject: [PATCH 070/103] part 71: serve.json kvnone_c20
+ prefill-decode-interval 48 -> 128
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 22 +++++++++++-----------
+ 1 file changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index 0395c8c4..5b96e3de 100644
+--- a/serve.json
++++ b/serve.json
+@@ -122,7 +122,7 @@
+     "args": {
+       "max-running-requests": "6",
+       "cuda-graph-max-bs-decode": "6",
+-      "prefill-decode-interval": "48",
++      "prefill-decode-interval": "128",
+       "swa-full-tokens-ratio": "0.4",
+       "schedule-policy": "shortest-prefill-first",
+       "stream-interval": "20",
+@@ -212,16 +212,6 @@
+     },
+     "env": {}
+   },
+-  "kvnone_c6": {
+-    "args": {
+-      "max-running-requests": "2",
+-      "cuda-graph-max-bs-decode": "2",
+-      "stream-interval": "20",
+-      "spec-collective-swap": true,
+-      "prefill-decode-interval": "128"
+-    },
+-    "env": {}
+-  },
+   "hicache_c80": {
+     "args": {
+       "hicache-write-policy": "write_back",
+@@ -231,5 +221,15 @@
+       "prefill-decode-interval": "0"
+     },
+     "env": {}
++  },
++  "kvnone_c6": {
++    "args": {
++      "max-running-requests": "2",
++      "cuda-graph-max-bs-decode": "2",
++      "stream-interval": "20",
++      "spec-collective-swap": true,
++      "prefill-decode-interval": "128"
++    },
++    "env": {}
+   }
+ }

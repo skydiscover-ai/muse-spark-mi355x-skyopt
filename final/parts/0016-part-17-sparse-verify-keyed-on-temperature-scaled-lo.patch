@@ -1,0 +1,535 @@
+From 34c6b58ad731493bb51f2e0280372a2925345a2a Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sun, 1 Nov 2026 02:49:50 +0000
+Subject: [PATCH 016/103] part 17: sparse verify keyed on temperature-scaled
+ logits; window-only test; verify-reduce tile guard; output-buffer checks
+ before raw-pointer launches
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../jit/csrc/muse_spark/verify_attention.cuh  |  2 +
+ .../ops/attention/gqa_verify_splitkv_2kv.py   | 10 ++
+ .../ops/muse_spark/verify_attention.py        | 23 +++++
+ sglang/srt/layers/attention/triton_backend.py | 21 ++++-
+ sglang/srt/layers/logits_processor.py         | 21 ++++-
+ sglang/srt/speculative/dflash_worker_v2.py    | 10 +-
+ .../ops/attention/test_gqa_verify_bn_guard.py | 46 +++++++++
+ .../test_verify_partials_buffer_checks.py     | 93 +++++++++++++++++++
+ .../test_verify_reads_window_only.py          | 75 +++++++++++++++
+ .../dflash/test_sparse_verify_temps_keying.py | 83 +++++++++++++++++
+ 10 files changed, 375 insertions(+), 9 deletions(-)
+ create mode 100644 test/registered/kernels/ops/attention/test_gqa_verify_bn_guard.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_verify_partials_buffer_checks.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_verify_reads_window_only.py
+ create mode 100644 test/registered/spec/dflash/test_sparse_verify_temps_keying.py
+
+diff --git a/sglang/kernels/jit/csrc/muse_spark/verify_attention.cuh b/sglang/kernels/jit/csrc/muse_spark/verify_attention.cuh
+index 320163b2..b8223692 100644
+--- a/sglang/kernels/jit/csrc/muse_spark/verify_attention.cuh
++++ b/sglang/kernels/jit/csrc/muse_spark/verify_attention.cuh
+@@ -485,6 +485,8 @@ void muse_verify_attention_partials(
+   const int64_t num_seqs = N.unwrap();
+   RuntimeCheck(q.size(0) == num_seqs * 8, "q rows != 8 x num_seqs");
+   RuntimeCheck(k.dtype().bits == 8 && v.dtype().bits == 8, "K/V must be FP8 e4m3");
++  RuntimeCheck(partial.dtype().bits == 32 && maximum.dtype().bits == 32 && denom.dtype().bits == 32,
++               "partial/maximum/denom must be fp32");
+   RuntimeCheck(k.stride(0) == v.stride(0), "K and V page strides differ");
+   RuntimeCheck(num_seqs <= verify::kMaxSeqs, "too many requests for the verify plan");
+   if (num_seqs == 0) return;
+diff --git a/sglang/kernels/ops/attention/gqa_verify_splitkv_2kv.py b/sglang/kernels/ops/attention/gqa_verify_splitkv_2kv.py
+index 7566eb01..396a5af7 100644
+--- a/sglang/kernels/ops/attention/gqa_verify_splitkv_2kv.py
++++ b/sglang/kernels/ops/attention/gqa_verify_splitkv_2kv.py
+@@ -437,6 +437,16 @@ def gqa_verify_splitkv_2kv(
+     """Full-attention verify, 8 tokens x 16 Q heads x 2 KV heads per (request, split) program, BF16 QK / PV.
+     With ``gate`` ([tokens, 16 * 64]), the output is the per-head RMS norm of the attention x sigmoid(gate).
+     """
++    if bn != 64:
++        # The 64-key tile plan is pinned in three copies: this kwarg's
++        # default, the bn argument forwarded to the reduce kernels below, and
++        # constexpr int kTile = 64 in csrc/muse_spark/verify_attention.cuh --
++        # the balanced partials kernel always writes 64-wide tiles, so any
++        # other bn silently mis-reduces. Raise (not assert: survives -O).
++        raise ValueError(
++            f"gqa_verify_splitkv_2kv: bn must be 64 (got {bn}); the tile plan "
++            "is fixed by kTile = 64 in muse_spark/verify_attention.cuh"
++        )
+     num_seqs = seqused_k.numel()
+     heads = q.shape[1]
+     assert q.dtype == torch.bfloat16 and k.dtype == v.dtype
+diff --git a/sglang/kernels/ops/muse_spark/verify_attention.py b/sglang/kernels/ops/muse_spark/verify_attention.py
+index 2453954f..d5021276 100644
+--- a/sglang/kernels/ops/muse_spark/verify_attention.py
++++ b/sglang/kernels/ops/muse_spark/verify_attention.py
+@@ -75,6 +75,29 @@ def verify_partials(
+     if seqused_k.dtype != torch.int64:
+         seqused_k = seqused_k.long()
+     segments = num_seqs * splits if sliding else work + num_seqs
++    # The kernel takes partial/maximum/denom as raw data_ptr()s (the .cuh
++    # TensorMatchers cover q/k/v/table/seqlens only): validate them here,
++    # where both callers pass through. Each segment program writes 8 tokens
++    # x 16 heads = 128 rows -- balanced [rows, 64]/[rows] and sliding
++    # [tokens, heads, splits, 64]/[tokens, heads, splits] layouts both hold
++    # exactly segments * 128 rows.
++    out_rows = segments * 128
++    for _name, _t, _need in (
++        ("partial", partial, out_rows * 64),
++        ("maximum", maximum, out_rows),
++        ("denom", denom, out_rows),
++    ):
++        if _t.dtype != torch.float32:
++            raise ValueError(f"verify_partials: {_name} must be fp32, got {_t.dtype}")
++        if _t.device != q.device:
++            raise ValueError(f"verify_partials: {_name} on {_t.device}, q on {q.device}")
++        if not _t.is_contiguous():
++            raise ValueError(f"verify_partials: {_name} must be contiguous")
++        if _t.numel() < _need:
++            raise ValueError(
++                f"verify_partials: {_name} holds {_t.numel()} elements, kernel "
++                f"writes {_need} (segments={segments} x 128 rows)"
++            )
+     _jit_module(sliding).partials(
+         q, k, v, block_table, seqused_k, partial, maximum, denom, k_descale, segments,
+         splits if sliding else work, min_chunk, softmax_scale * _LOG2E,
+diff --git a/sglang/srt/layers/attention/triton_backend.py b/sglang/srt/layers/attention/triton_backend.py
+index 98003534..f63897b0 100644
+--- a/sglang/srt/layers/attention/triton_backend.py
++++ b/sglang/srt/layers/attention/triton_backend.py
+@@ -122,6 +122,18 @@ def _all_attention_layers_windowed(model) -> bool:
+     )
+ 
+ 
++def _verify_reads_window_only(model, enable_deterministic: bool, dcp_size: int) -> bool:
++    """Target-verify replays may skip packing the full-context kv_indices only
++    when every attention layer is sliding-window -- forward_extend then has no
++    reader of the full-context stream -- and neither deterministic mode nor DCP
++    forces the unified read path."""
++    return (
++        _all_attention_layers_windowed(model)
++        and not enable_deterministic
++        and dcp_size == 1
++    )
++
++
+ def logit_capping_mod(logit_capping_method, logit_cap):
+     # positive logit_cap -> tanh cap
+     if logit_capping_method == "tanh":
+@@ -380,11 +392,10 @@ class TritonAttnBackend(AttentionBackend):
+         # Target-verify replays fill only the sliding-window KV indices when every
+         # attention layer of this backend's model is windowed (e.g. a DFlash draft):
+         # forward_extend then never reads the full-context kv_indices.
+-        self.verify_reads_window_only = (
+-            self.muse_spark_rocm_paths
+-            and _all_attention_layers_windowed(getattr(model_runner, "model", None))
+-            and not self.enable_deterministic
+-            and self.dcp_size == 1
++        self.verify_reads_window_only = self.muse_spark_rocm_paths and _verify_reads_window_only(
++            getattr(model_runner, "model", None),
++            self.enable_deterministic,
++            self.dcp_size,
+         )
+         log_once(
+             ("Triton ROCm Muse Spark scope", self.muse_spark_rocm_paths, self.verify_reads_window_only),
+diff --git a/sglang/srt/layers/logits_processor.py b/sglang/srt/layers/logits_processor.py
+index 4e22e8f0..1178651f 100644
+--- a/sglang/srt/layers/logits_processor.py
++++ b/sglang/srt/layers/logits_processor.py
+@@ -1046,7 +1046,12 @@ class LogitsProcessor(nn.Module):
+         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+ 
+     def _deferred_topk_shard_keys(
+-        self, logits: torch.Tensor, k: int, col_offset: int, valid_width: int
++        self,
++        logits: torch.Tensor,
++        k: int,
++        col_offset: int,
++        valid_width: int,
++        temps: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         """This rank's top-k of the softcapped shard, as order-preserving int64
+         keys ``(sortable value bits << 18) | (0x3FFFF - global id)``: key order
+@@ -1065,6 +1070,13 @@ class LogitsProcessor(nn.Module):
+         else:
+             capped.copy_(shard)
+         capped = capped + 0.0  # canonicalize -0.0: dense treats +-0 as a tie
++        if temps is not None:
++            # Key on the temperature-scaled value (correctly-rounded fp32
++            # division, the dense arm's own op), so the support equals the
++            # dense top-k of ``capped / t`` for every t -- the same contract
++            # as the fused K1a (sparse_verify_select) ``temps`` path. At
++            # t == 1.0 the division is an IEEE identity: bitwise no-op.
++            capped = capped / temps[:, None]
+ 
+         def to_keys(vals: torch.Tensor, gids: torch.Tensor) -> torch.Tensor:
+             b = vals.view(torch.int32)
+@@ -1102,7 +1114,7 @@ class LogitsProcessor(nn.Module):
+         return torch.topk(to_keys(capped, ids), k, dim=-1).values
+ 
+     def deferred_topk(
+-        self, logits: torch.Tensor, k: int
++        self, logits: torch.Tensor, k: int, temps: torch.Tensor | None = None
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """Global top-k of the full softcapped logits from a target-verify vocab
+         shard, gathering k order-preserving keys per rank instead of the shard.
+@@ -1142,6 +1154,7 @@ class LogitsProcessor(nn.Module):
+                 col_offset,
+                 self.final_logit_softcapping or 0.0,
+                 k,
++                temps=temps,
+                 oneshot=num_tokens <= 64
+                 and not torch.cuda.is_current_stream_capturing(),
+             )
+@@ -1157,7 +1170,9 @@ class LogitsProcessor(nn.Module):
+             )
+             # one launch replaces topk+decode (52-64 -> 7 us); bitwise
+             return gathered_keys_merge(gathered, k)
+-        local = self._deferred_topk_shard_keys(logits, k, col_offset, valid_width)
++        local = self._deferred_topk_shard_keys(
++            logits, k, col_offset, valid_width, temps=temps
++        )
+         gathered = torch.empty(
+             (group.world_size, num_tokens, k),
+             dtype=torch.int64,
+diff --git a/sglang/srt/speculative/dflash_worker_v2.py b/sglang/srt/speculative/dflash_worker_v2.py
+index 178fde0e..a21af43b 100644
+--- a/sglang/srt/speculative/dflash_worker_v2.py
++++ b/sglang/srt/speculative/dflash_worker_v2.py
+@@ -3246,8 +3246,16 @@ class DFlashWorkerV2(BaseSpecWorker):
+                         int(logits_output.next_token_logits.shape[0]),
+                         k_top,
+                     )
++                # A4 review fix: key the sparse-verify support on the
++                # temperature-scaled logits, like the dense arm (which
++                # top-ks next_token_logits / temperature). Expanded to one
++                # temperature per verify row; bitwise no-op at t == 1.0.
++                _temps = sampling_info.temperatures.view(-1).float()
++                _rows = logits_output.next_token_logits.shape[0]
++                if _temps.numel() and _rows != _temps.numel():
++                    _temps = _temps.repeat_interleave(_rows // _temps.numel())
+                 self._sparse_topk = target_lp.deferred_topk(
+-                    logits_output.next_token_logits, k_top
++                    logits_output.next_token_logits, k_top, temps=_temps
+                 )
+                 logits_output.next_token_logits = None
+             else:
+diff --git a/test/registered/kernels/ops/attention/test_gqa_verify_bn_guard.py b/test/registered/kernels/ops/attention/test_gqa_verify_bn_guard.py
+new file mode 100644
+index 00000000..240023a6
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_gqa_verify_bn_guard.py
+@@ -0,0 +1,46 @@
++"""M2 review fix test: gqa_verify_splitkv_2kv rejects any bn != 64 before
++touching its arguments. The 64-key tile plan exists in three copies (the
++wrapper kwarg, the bn forwarded to the reduce kernels, and kTile = 64 in
++csrc/muse_spark/verify_attention.cuh); the guard makes a drifted caller fail
++loudly instead of mis-reducing."""
++
++import pytest
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=10, stage="jit-kernel-unit", runner_config="amd")
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++
++@pytest.mark.parametrize("bad_bn", [16, 32, 128])
++def test_bn_guard_rejects_non_64(bad_bn):
++    from sglang.kernels.ops.attention.gqa_verify_splitkv_2kv import (
++        gqa_verify_splitkv_2kv,
++    )
++
++    # The guard fires before any argument is touched: dummies suffice.
++    with pytest.raises(ValueError, match="bn must be 64"):
++        gqa_verify_splitkv_2kv(
++            None, None, None, None, None, None, 0.0, None, None, bn=bad_bn
++        )
++
++
++def test_bn_64_passes_the_guard():
++    from sglang.kernels.ops.attention.gqa_verify_splitkv_2kv import (
++        gqa_verify_splitkv_2kv,
++    )
++
++    # bn=64 must get past the guard to the entry asserts (which then fire on
++    # the dummy q, proving the guard itself did not reject the valid plan).
++    with pytest.raises((AssertionError, AttributeError)):
++        gqa_verify_splitkv_2kv(
++            None, None, None, None, None, None, 0.0, None, None, bn=64
++        )
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/kernels/ops/muse_spark/test_verify_partials_buffer_checks.py b/test/registered/kernels/ops/muse_spark/test_verify_partials_buffer_checks.py
+new file mode 100644
+index 00000000..762bf3dd
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_verify_partials_buffer_checks.py
+@@ -0,0 +1,93 @@
++"""M3 review fix test: verify_partials validates its output buffers
++(partial/maximum/denom) -- previously they went straight to data_ptr() with
++no check at any layer. Required capacity is segments * 128 rows (8 tokens x
++16 heads per segment program), identical for the balanced ([rows, 64]) and
++sliding ([tokens, heads, splits, 64]) layouts."""
++
++import pytest
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=15, stage="jit-kernel-unit", runner_config="amd")
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++NUM_SEQS, WORK = 2, 4
++SEGMENTS = WORK + NUM_SEQS  # balanced grid
++ROWS = SEGMENTS * 128
++
++
++def _args(partial, maximum, denom):
++    dev = "cuda"
++    q = torch.zeros((NUM_SEQS * 8, 16, 64), dtype=torch.bfloat16, device=dev)
++    k = torch.zeros((4, 16, 2, 64), dtype=torch.uint8, device=dev)
++    v = torch.zeros_like(k)
++    table = torch.zeros((NUM_SEQS, 4), dtype=torch.int32, device=dev)
++    seqused = torch.full((NUM_SEQS,), 8, dtype=torch.int64, device=dev)
++    return (q, k, v, table, seqused, partial, maximum, denom, None, 1.0)
++
++
++def _good():
++    dev = "cuda"
++    return (
++        torch.zeros((ROWS, 64), dtype=torch.float32, device=dev),
++        torch.zeros((ROWS,), dtype=torch.float32, device=dev),
++        torch.zeros((ROWS,), dtype=torch.float32, device=dev),
++    )
++
++
++def test_undersized_buffers_rejected():
++    from sglang.kernels.ops.muse_spark.verify_attention import verify_partials
++
++    p, m, d = _good()
++    for bad in (
++        (p[:-1], m, d),
++        (p, m[:-1], d),
++        (p, m, d[:-1]),
++    ):
++        with pytest.raises(ValueError, match="elements"):
++            verify_partials(*_args(*bad), work=WORK)
++
++
++def test_wrong_dtype_device_layout_rejected():
++    from sglang.kernels.ops.muse_spark.verify_attention import verify_partials
++
++    p, m, d = _good()
++    with pytest.raises(ValueError, match="fp32"):
++        verify_partials(*_args(p.half(), m, d), work=WORK)
++    with pytest.raises(ValueError, match="on "):
++        verify_partials(*_args(p, m.cpu(), d), work=WORK)
++    with pytest.raises(ValueError, match="contiguous"):
++        big = torch.zeros((ROWS, 128), dtype=torch.float32, device="cuda")
++        verify_partials(*_args(big[:, :64], m, d), work=WORK)
++
++
++def test_valid_buffers_reach_the_kernel_both_layouts(monkeypatch):
++    import sglang.kernels.ops.muse_spark.verify_attention as va
++
++    calls = []
++
++    class _Stub:
++        def partials(self, *a):
++            calls.append(a)
++
++    monkeypatch.setattr(va, "_jit_module", lambda sliding: _Stub())
++
++    # balanced 2-D layout
++    va.verify_partials(*_args(*_good()), work=WORK)
++    # sliding 4-D layout: segments = num_seqs * splits
++    splits = 3
++    seg = NUM_SEQS * splits
++    p4 = torch.zeros((NUM_SEQS * 8, 16, splits, 64), dtype=torch.float32, device="cuda")
++    m3 = torch.zeros((NUM_SEQS * 8, 16, splits), dtype=torch.float32, device="cuda")
++    d3 = torch.zeros_like(m3)
++    assert p4.numel() == seg * 128 * 64 and m3.numel() == seg * 128
++    va.verify_partials(*_args(p4, m3, d3), splits=splits)
++    assert len(calls) == 2
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/kernels/ops/muse_spark/test_verify_reads_window_only.py b/test/registered/kernels/ops/muse_spark/test_verify_reads_window_only.py
+new file mode 100644
+index 00000000..fc84db3c
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_verify_reads_window_only.py
+@@ -0,0 +1,75 @@
++"""A7 review fix test: with/without coverage for ``verify_reads_window_only``
++(previously zero test hits). The flag licenses the target-verify replay to
++skip ``pack_read_stream`` into the full-context ``cuda_graph_kv_indices``;
++that skip is sound exactly when every attention layer is sliding-window (no
++reader of the full-context stream exists in ``forward_extend``) AND neither
++deterministic mode nor DCP forces the unified read path. Each condition is
++flipped individually."""
++
++import pytest
++import torch
++from torch import nn
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=10, stage="jit-kernel-unit", runner_config="amd")
++
++
++def _layer(window):
++    from sglang.srt.layers.radix_attention import RadixAttention
++
++    m = RadixAttention.__new__(RadixAttention)
++    nn.Module.__init__(m)
++    m.sliding_window_size = window
++    return m
++
++
++def test_verify_reads_window_only_with_without():
++    from sglang.srt.layers.attention.triton_backend import (
++        _verify_reads_window_only,
++    )
++
++    windowed = nn.ModuleList([_layer(2048), _layer(2047)])
++    mixed = nn.ModuleList([_layer(2048), _layer(-1)])
++
++    # WITH: all layers windowed, non-deterministic, no DCP
++    assert _verify_reads_window_only(windowed, False, 1)
++
++    # WITHOUT, one condition flipped at a time:
++    assert not _verify_reads_window_only(mixed, False, 1)  # a full layer reads kv_indices
++    assert not _verify_reads_window_only(windowed, True, 1)  # deterministic unified reads
++    assert not _verify_reads_window_only(windowed, False, 2)  # DCP
++    assert not _verify_reads_window_only(None, False, 1)  # no model, never skip
++    assert not _verify_reads_window_only(nn.ModuleList([nn.Linear(2, 2)]), False, 1)
++
++
++def test_flag_implies_no_full_context_reader():
++    """The invariant that makes the :728 skip byte-safe: whenever the flag is
++    True the model has NO full-context RadixAttention layer, so nothing in
++    forward_extend consumes the unpacked cuda_graph_kv_indices."""
++    from sglang.srt.layers.attention.triton_backend import (
++        _verify_reads_window_only,
++    )
++    from sglang.srt.layers.radix_attention import RadixAttention
++
++    cases = [
++        nn.ModuleList([_layer(2048)]),
++        nn.ModuleList([_layer(2048), _layer(-1)]),
++        nn.ModuleList([_layer(2048), _layer(None)]),
++        nn.ModuleList([nn.Linear(2, 2)]),
++    ]
++    for model in cases:
++        if _verify_reads_window_only(model, False, 1):
++            full = [
++                m
++                for m in model.modules()
++                if isinstance(m, RadixAttention)
++                and not (m.sliding_window_size is not None and m.sliding_window_size > -1)
++            ]
++            assert not full
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/spec/dflash/test_sparse_verify_temps_keying.py b/test/registered/spec/dflash/test_sparse_verify_temps_keying.py
+new file mode 100644
+index 00000000..d7e8d017
+--- /dev/null
++++ b/test/registered/spec/dflash/test_sparse_verify_temps_keying.py
+@@ -0,0 +1,83 @@
++"""A4 review fix test: the sparse-verify support set is keyed on
++temperature-SCALED capped logits, matching the dense arm's top-k of
++``capped / t`` at every temperature (boundary ties included), and passing
++``temps`` of ones is bitwise identical to passing no temps (the t == 1.0
++benchmark path is a no-op)."""
++
++import pytest
++import torch
++
++from sglang.kernels.ops.speculative.sparse_verify_select import (
++    scaled_shard_topk_keys,
++)
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=60, stage="jit-kernel-unit", runner_config="amd")
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++K = 64
++
++
++def _dense_support(capped: torch.Tensor, temps: torch.Tensor) -> torch.Tensor:
++    """Dense-arm reference: ids of the top-64 of capped / t, ties to lowest id."""
++    scaled = capped / temps[:, None]
++    # key exactly like the kernel: value desc, then lowest id
++    b = scaled.view(torch.int32)
++    srt = ((b ^ ((b >> 31) | -(2**31))).to(torch.int64)) & 0xFFFFFFFF
++    ids = torch.arange(capped.shape[1], device=capped.device)
++    keys = (srt << 18) | (0x3FFFF - ids)
++    top = torch.topk(keys, K, dim=-1).values
++    return 0x3FFFF - (top & 0x3FFFF)
++
++
++def _kernel_support(logits: torch.Tensor, temps, oneshot: bool) -> torch.Tensor:
++    payload = scaled_shard_topk_keys(logits, 0, 0.0, K, temps=temps, oneshot=oneshot)
++    return 0x3FFFF - (payload[:, :K] & 0x3FFFF)
++
++
++@pytest.mark.parametrize("oneshot", [False, True])
++@pytest.mark.parametrize("t", [0.7, 1.3])
++def test_scaled_keying_matches_dense_support(oneshot, t):
++    torch.manual_seed(0)
++    m, width = 32, 4096
++    logits = torch.randn((m, width), dtype=torch.float32, device="cuda")
++    # engineered boundary ties: duplicate the k-th value across extra columns
++    # so a cap-keyed and a scale-keyed selection can disagree at t != 1
++    vals, _ = torch.sort(logits, dim=-1, descending=True)
++    logits[:, 100] = vals[:, K - 1]
++    logits[:, 2000] = vals[:, K - 1]
++    temps = torch.full((m,), t, dtype=torch.float32, device="cuda")
++    got = _kernel_support(logits, temps, oneshot)
++    want = _dense_support(logits, temps)
++    assert torch.equal(torch.sort(got, -1).values, torch.sort(want, -1).values)
++
++
++@pytest.mark.parametrize("oneshot", [False, True])
++def test_temps_of_ones_is_bitwise_noop(oneshot):
++    torch.manual_seed(1)
++    m, width = 48, 4096
++    logits = torch.randn((m, width), dtype=torch.float32, device="cuda")
++    ones = torch.ones((m,), dtype=torch.float32, device="cuda")
++    a = scaled_shard_topk_keys(logits, 0, 30.0, K, temps=None, oneshot=oneshot)
++    b = scaled_shard_topk_keys(logits, 0, 30.0, K, temps=ones, oneshot=oneshot)
++    assert torch.equal(a, b)
++
++
++def test_torch_front_scales_like_dense():
++    """The torch-front fallback (_deferred_topk_shard_keys) keys on the same
++    scaled value, so fused and torch fronts stay mutually bitwise."""
++    from sglang.srt.layers.logits_processor import LogitsProcessor
++
++    torch.manual_seed(2)
++    m, width = 16, 2048
++    logits = torch.randn((m, width), dtype=torch.float32, device="cuda")
++    temps = torch.full((m,), 0.7, dtype=torch.float32, device="cuda")
++    lp = LogitsProcessor.__new__(LogitsProcessor)
++    lp.final_logit_softcapping = 0.0
++    keys = LogitsProcessor._deferred_topk_shard_keys(
++        lp, logits, K, 0, width, temps=temps
++    )
++    got = 0x3FFFF - (keys & 0x3FFFF)
++    want = _dense_support(logits + 0.0, temps)
++    assert torch.equal(torch.sort(got, -1).values, torch.sort(want, -1).values)

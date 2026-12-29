@@ -1,0 +1,315 @@
+From 8a4a0204608d9a1033669c60b27645f8f5118dc6 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:54 +0000
+Subject: [PATCH 062/103] part 63: one tagged broadcast launch per
+ speculative TP sync pair (collective-swap cells)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../jit/csrc/speculative/tp_tag_broadcast.cuh | 123 +++++++++++++++++
+ .../ops/speculative/tp_tag_broadcast.py       | 124 ++++++++++++++++++
+ sglang/srt/speculative/spec_tp_sync.py        |  16 ++-
+ 3 files changed, 262 insertions(+), 1 deletion(-)
+ create mode 100644 sglang/kernels/jit/csrc/speculative/tp_tag_broadcast.cuh
+ create mode 100644 sglang/kernels/ops/speculative/tp_tag_broadcast.py
+
+diff --git a/sglang/kernels/jit/csrc/speculative/tp_tag_broadcast.cuh b/sglang/kernels/jit/csrc/speculative/tp_tag_broadcast.cuh
+new file mode 100644
+index 00000000..0f57db88
+--- /dev/null
++++ b/sglang/kernels/jit/csrc/speculative/tp_tag_broadcast.cuh
+@@ -0,0 +1,123 @@
++// Rank 0's speculative decision (accept_len, bonus, one extra word) broadcast to the TP group in ONE launch, for
++// SpecTpSync.sync_pair under --spec-collective-swap. Rank 0 stores every 64-bit value as two packets
++// (epoch << 32 | 32-bit half) straight into each peer's mailbox (system scope, over xGMI); a peer polls its own
++// mailbox until both packets of a value carry this call's epoch, then writes the value in place. A packet is one
++// 64-bit store, so data and its arrival tag land together: no flag round, no fence, no copy-in / copy-out.
++//
++// Mailbox: per rank kSlots x [2 x kMaxValues] uint64, zeroed at allocation (epochs start at 1). Call e uses slot
++// e % kSlots. Every rank launches the same call sequence, so the per-rank epoch counters agree. Rank 0 never waits,
++// so it may run ahead by the calls issued between two TP collectives of the same stream (the verify graph's
++// all-reduces bound it to one); a slot is overwritten only kSlots calls later. An overrun or a dead rank 0 leaves a
++// peer polling: the poll traps after 60 s so the launch fails instead of hanging.
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/utils.cuh>
++
++#include <dlpack/dlpack.h>
++#include <hip/hip_runtime.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++
++namespace sglang {
++namespace tp_tag_broadcast {
++
++constexpr int kSlots = 8;
++constexpr int kMaxValues = 512;  // 2 x bs + 1 values per call
++constexpr int kThreads = 256;
++constexpr uint64_t kTrapTicks = 60ull * 100000000ull;  // 60 s of the 100 MHz constant clock
++
++template <typename TA, typename TB>
++__global__ void tag_broadcast_kernel(
++    TA* __restrict__ accept_len,
++    TB* __restrict__ bonus,
++    int64_t* __restrict__ word,
++    const int64_t* __restrict__ peers,
++    int32_t* __restrict__ epoch,
++    int64_t extra,
++    int bs,
++    int rank,
++    int world) {
++  const uint32_t ep = (uint32_t)epoch[0] + 1u;
++  const int n = 2 * bs + 1;
++  const int per = 2 * n;
++  const int64_t slot = (int64_t)(ep % kSlots) * 2 * kMaxValues;
++  if (rank == 0) {
++    for (int i = threadIdx.x; i < per * (world - 1); i += blockDim.x) {
++      const int p = 1 + i / per, k = i % per, j = k >> 1;
++      const int64_t v = j < bs ? (int64_t)accept_len[j] : j < 2 * bs ? (int64_t)bonus[j - bs] : extra;
++      const uint32_t half = (k & 1) ? (uint32_t)((uint64_t)v >> 32) : (uint32_t)v;
++      uint64_t* mb = reinterpret_cast<uint64_t*>(peers[p]) + slot + k;
++      __hip_atomic_store(mb, ((uint64_t)ep << 32) | half, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++    }
++    if (threadIdx.x == 0) word[0] = extra;
++  } else {
++    const uint64_t* mb = reinterpret_cast<const uint64_t*>(peers[rank]) + slot;
++    for (int j = threadIdx.x; j < n; j += blockDim.x) {
++      uint64_t lo, hi;
++      const uint64_t t0 = wall_clock64();
++      while (true) {
++        lo = __hip_atomic_load(mb + 2 * j, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++        hi = __hip_atomic_load(mb + 2 * j + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++        if ((uint32_t)(lo >> 32) == ep && (uint32_t)(hi >> 32) == ep) break;
++        if (wall_clock64() - t0 > kTrapTicks) __builtin_trap();
++      }
++      const int64_t v = (int64_t)((hi << 32) | (lo & 0xffffffffull));
++      if (j < bs) {
++        accept_len[j] = (TA)v;
++      } else if (j < 2 * bs) {
++        bonus[j - bs] = (TB)v;
++      } else {
++        word[0] = v;
++      }
++    }
++  }
++  __syncthreads();  // every thread read epoch[0] before it advances
++  if (threadIdx.x == 0) epoch[0] = (int32_t)ep;
++}
++
++template <typename TA, typename TB>
++struct TagBroadcast {
++  static void run(
++      tvm::ffi::TensorView accept_len,
++      tvm::ffi::TensorView bonus,
++      tvm::ffi::TensorView word,
++      tvm::ffi::TensorView peers,
++      tvm::ffi::TensorView epoch,
++      int64_t extra,
++      int64_t rank,
++      int64_t world) {
++    using namespace host;
++
++    SymbolicSize B = {"bs"};
++    SymbolicSize W = {"world"};
++    SymbolicDevice device_;
++    device_.set_options<kDLCUDA, kDLROCM>();
++    TensorMatcher({B}).with_dtype<TA>().with_device(device_).verify(accept_len);
++    TensorMatcher({B}).with_dtype<TB>().with_device(device_).verify(bonus);
++    TensorMatcher({1}).with_dtype<int64_t>().with_device(device_).verify(word);
++    TensorMatcher({W}).with_dtype<int64_t>().with_device(device_).verify(peers);
++    TensorMatcher({1}).with_dtype<int32_t>().with_device(device_).verify(epoch);
++    const int bs = static_cast<int>(B.unwrap());
++    RuntimeCheck(2 * bs + 1 <= kMaxValues, "tp_tag_broadcast: bs too large");
++    RuntimeCheck(static_cast<int64_t>(W.unwrap()) == world, "tp_tag_broadcast: peer table size != world");
++    RuntimeCheck(rank >= 0 && rank < world, "tp_tag_broadcast: bad rank");
++
++    LaunchKernel(1, kThreads, device_.unwrap())(
++        tag_broadcast_kernel<TA, TB>,
++        static_cast<TA*>(accept_len.data_ptr()),
++        static_cast<TB*>(bonus.data_ptr()),
++        static_cast<int64_t*>(word.data_ptr()),
++        static_cast<const int64_t*>(peers.data_ptr()),
++        static_cast<int32_t*>(epoch.data_ptr()),
++        extra,
++        bs,
++        static_cast<int>(rank),
++        static_cast<int>(world));
++  }
++};
++
++}  // namespace tp_tag_broadcast
++}  // namespace sglang
+diff --git a/sglang/kernels/ops/speculative/tp_tag_broadcast.py b/sglang/kernels/ops/speculative/tp_tag_broadcast.py
+new file mode 100644
+index 00000000..b94e42eb
+--- /dev/null
++++ b/sglang/kernels/ops/speculative/tp_tag_broadcast.py
+@@ -0,0 +1,124 @@
++"""One-launch TP broadcast of rank 0's speculative decision (tp_tag_broadcast.cuh), for SpecTpSync.sync_pair.
++
++Replaces, bit for bit (integer moves only), the packed exchange's pack copies + aiter all-gather + copy-backs: every
++rank ends with rank 0's accept_len, bonus and extra word. HIP only; the mailboxes are raw hipMalloc memory shared over
++IPC between the TP ranks of one node.
++"""
++
++from __future__ import annotations
++
++import ctypes
++import logging
++from typing import Optional
++
++import torch
++import torch.distributed as dist
++
++from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
++
++logger = logging.getLogger(__name__)
++
++# tp_tag_broadcast.cuh: kSlots x 2 x kMaxValues uint64 per rank
++_SLOTS, _MAX_VALUES = 8, 512
++_MAILBOX_BYTES = _SLOTS * 2 * _MAX_VALUES * 8
++_DTYPES = (torch.int32, torch.int64)
++
++
++@cache_once
++def _module(accept_dtype: torch.dtype, bonus_dtype: torch.dtype):
++    args = make_cpp_args(accept_dtype, bonus_dtype)
++    return load_jit(
++        "tp_tag_broadcast",
++        *args,
++        cuda_files=["speculative/tp_tag_broadcast.cuh"],
++        cuda_wrappers=[("tag_broadcast", f"tp_tag_broadcast::TagBroadcast<{args}>::run")],
++    )
++
++
++class _IpcHandle(ctypes.Structure):
++    _fields_ = [("reserved", ctypes.c_byte * 64)]  # hipIpcMemHandle_t
++
++
++def _check(rc: int, what: str) -> None:
++    if rc != 0:
++        raise RuntimeError(f"{what} failed: hipError {rc}")
++
++
++class TagBroadcaster:
++    """Collective at construction over ``tp_group`` (a GroupCoordinator): every rank must construct it, in the same
++    order relative to its other collectives. ``ready`` is agreed over the group, so either every rank uses it or
++    none does."""
++
++    def __init__(self, tp_group) -> None:
++        self.ready = False
++        self._rank = tp_group.rank_in_group
++        self._world = tp_group.world_size
++        device = tp_group.device
++        ok = True
++        try:
++            with torch.cuda.device(device):
++                hip = ctypes.CDLL("libamdhip64.so")
++                ptr = ctypes.c_void_p()
++                _check(hip.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(_MAILBOX_BYTES)), "hipMalloc")
++                _check(hip.hipMemset(ptr, 0, ctypes.c_size_t(_MAILBOX_BYTES)), "hipMemset")
++                _check(hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
++                handle = _IpcHandle()
++                _check(hip.hipIpcGetMemHandle(ctypes.byref(handle), ptr), "hipIpcGetMemHandle")
++                local = bytes(handle)
++                for dtypes in [(a, b) for a in _DTYPES for b in _DTYPES]:
++                    _module(*dtypes)  # build now: nothing compiles while serving
++        except Exception as e:  # noqa: BLE001 - any failure keeps the packed all-gather
++            logger.warning("tp_tag_broadcast unavailable on this rank: %s", e)
++            ok, local = False, b""
++        handles = [None] * self._world
++        dist.all_gather_object(handles, local, group=tp_group.cpu_group)
++        ok = ok and all(handles)
++        pointers = []
++        if ok:
++            try:
++                for r, h in enumerate(handles):
++                    if r == self._rank:
++                        pointers.append(ptr.value)
++                        continue
++                    p = ctypes.c_void_p()
++                    _check(
++                        hip.hipIpcOpenMemHandle(ctypes.byref(p), _IpcHandle.from_buffer_copy(h), ctypes.c_uint(1)),
++                        "hipIpcOpenMemHandle",
++                    )
++                    pointers.append(p.value)
++            except Exception as e:  # noqa: BLE001
++                logger.warning("tp_tag_broadcast unavailable on this rank: %s", e)
++                ok = False
++        agree = torch.tensor([int(ok)], dtype=torch.int32)
++        dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=tp_group.cpu_group)
++        if not agree.item():
++            return
++        self._peers = torch.tensor(pointers, dtype=torch.int64, device=device)
++        self._epoch = torch.zeros(1, dtype=torch.int32, device=device)
++        self._word = torch.zeros(1, dtype=torch.int64, device=device)
++        self.ready = True
++
++    def supports(self, accept_len: torch.Tensor, bonus: torch.Tensor) -> bool:
++        return (
++            self.ready
++            and accept_len.dtype in _DTYPES
++            and bonus.dtype in _DTYPES
++            and accept_len.is_contiguous()
++            and bonus.is_contiguous()
++            and 2 * accept_len.numel() + 1 <= _MAX_VALUES
++        )
++
++    def __call__(self, accept_len: torch.Tensor, bonus: torch.Tensor, extra: Optional[int]) -> torch.Tensor:
++        """In place: rank 0's accept_len and bonus on every rank. Returns rank 0's ``extra`` (0 when None) as a
++        1-element int64 device tensor, valid until the next call."""
++        _module(accept_len.dtype, bonus.dtype).tag_broadcast(
++            accept_len.view(-1),
++            bonus.view(-1),
++            self._word,
++            self._peers,
++            self._epoch,
++            0 if extra is None else int(extra),
++            self._rank,
++            self._world,
++        )
++        return self._word
+diff --git a/sglang/srt/speculative/spec_tp_sync.py b/sglang/srt/speculative/spec_tp_sync.py
+index f43fcb32..586fa7c4 100644
+--- a/sglang/srt/speculative/spec_tp_sync.py
++++ b/sglang/srt/speculative/spec_tp_sync.py
+@@ -7,7 +7,7 @@ from enum import IntEnum
+ import torch
+ 
+ from sglang.srt.environ import envs
+-from sglang.srt.utils import get_available_gpu_memory
++from sglang.srt.utils import get_available_gpu_memory, is_hip
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -136,6 +136,14 @@ class SpecTpSync:
+         self._sites = sites if tp_group.world_size > 1 else frozenset()
+         self._packed = _packed_enabled()
+         self._pack_bufs: dict = {}
++        # HIP: the packed exchange as one tagged-push launch (tp_tag_broadcast); collective over the group
++        self._tagged = None
++        self._tagged_logged = False
++        if self._packed and self._sites and is_hip():
++            from sglang.kernels.ops.speculative.tp_tag_broadcast import TagBroadcaster
++
++            tagged = TagBroadcaster(tp_group)
++            self._tagged = tagged if tagged.ready else None
+         if sites != _ALL and tp_group.world_size > 1 and tp_group.rank_in_group == 0:
+             logger.warning(
+                 "Speculative TP sync limited to %s.",
+@@ -179,6 +187,12 @@ class SpecTpSync:
+             return word
+         bs = accept_len.numel()
+         assert bonus.numel() == bs, (accept_len.shape, bonus.shape)
++        if self._tagged is not None and self._tagged.supports(accept_len, bonus):
++            word = self._tagged(accept_len, bonus, extra)
++            if not self._tagged_logged:
++                self._tagged_logged = True
++                logger.info("Speculative TP sync: one tagged broadcast launch per pair active (bs=%d)", bs)
++            return word if extra is not None else None
+         n_extra = 0 if extra is None else 2  # the word and a pad: 16 B, the custom all-gather's granularity
+         payload, gathered = self._pack_buffers(bs, accept_len.device, n_extra)
+         payload[:bs].copy_(accept_len.view(-1))

@@ -1,0 +1,26 @@
+From 3701303b311ec4858496fe2c7be80f58e93a303d Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 22:50:41 +0000
+Subject: [PATCH 040/103] part 41: serve.json kvnone_c8
+ prefill-decode-interval 64 and spec-collective-swap on
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/serve.json b/serve.json
+index e0f3abe8..dc739e02 100644
+--- a/serve.json
++++ b/serve.json
+@@ -69,7 +69,9 @@
+     "args": {
+       "max-running-requests": "2",
+       "cuda-graph-max-bs-decode": "2",
+-      "stream-interval": "20"
++      "stream-interval": "20",
++      "spec-collective-swap": true,
++      "prefill-decode-interval": "64"
+     },
+     "env": {}
+   },

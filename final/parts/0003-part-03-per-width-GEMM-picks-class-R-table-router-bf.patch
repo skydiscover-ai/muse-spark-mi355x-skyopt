@@ -1,0 +1,3098 @@
+From 763ff841fe81a1dbc15d2abad7f6eec33034f611 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 31 Oct 2026 18:03:37 +0000
+Subject: [PATCH 003/103] part 03: per-width GEMM picks (class R table),
+ router bf16x3, GEMM dispatch replay
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../gemm/configs/README_verify_width_gemm.md  |  166 +++
+ ..._gemm,device_name=AMD_Instinct_MI355X.json | 1117 +++++++++++++++++
+ sglang/kernels/ops/gemm/resolved_a16w16.py    |   36 +
+ sglang/kernels/ops/gemm/router_gemm_bf16x3.py |  131 ++
+ sglang/kernels/ops/gemm/verify_width_gemm.py  |  162 +++
+ sglang/kernels/ops/gemm/width_triton_gemm.py  |  156 +++
+ sglang/srt/layers/logits_processor.py         |    7 +-
+ sglang/srt/layers/quantization/unquant.py     |   39 +-
+ sglang/srt/models/dflash.py                   |   16 +-
+ sglang/srt/rocm_muse_spark/model.py           |  121 +-
+ .../muse_spark/bench_muse_draft_mlp_gemm.py   |   77 ++
+ .../muse_spark/bench_router_gemm_bf16x3.py    |   65 +
+ .../muse_spark/bench_verify_width_gemm.py     |   97 ++
+ .../muse_spark/test_gemm_dispatch_replay.py   |  287 +++++
+ .../test_muse_draft_mlp_dispatch.py           |   64 +
+ .../ops/muse_spark/test_router_gemm_bf16x3.py |   91 ++
+ .../ops/muse_spark/test_verify_width_gemm.py  |  207 +++
+ 17 files changed, 2813 insertions(+), 26 deletions(-)
+ create mode 100644 sglang/kernels/ops/gemm/configs/README_verify_width_gemm.md
+ create mode 100644 sglang/kernels/ops/gemm/configs/verify_width_gemm,device_name=AMD_Instinct_MI355X.json
+ create mode 100644 sglang/kernels/ops/gemm/resolved_a16w16.py
+ create mode 100644 sglang/kernels/ops/gemm/router_gemm_bf16x3.py
+ create mode 100644 sglang/kernels/ops/gemm/verify_width_gemm.py
+ create mode 100644 sglang/kernels/ops/gemm/width_triton_gemm.py
+ create mode 100644 test/registered/kernels/benchmark/muse_spark/bench_muse_draft_mlp_gemm.py
+ create mode 100644 test/registered/kernels/benchmark/muse_spark/bench_router_gemm_bf16x3.py
+ create mode 100644 test/registered/kernels/benchmark/muse_spark/bench_verify_width_gemm.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_gemm_dispatch_replay.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_muse_draft_mlp_dispatch.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_router_gemm_bf16x3.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_verify_width_gemm.py
+
+diff --git a/sglang/kernels/ops/gemm/configs/README_verify_width_gemm.md b/sglang/kernels/ops/gemm/configs/README_verify_width_gemm.md
+new file mode 100644
+index 00000000..eb7e60a7
+--- /dev/null
++++ b/sglang/kernels/ops/gemm/configs/README_verify_width_gemm.md
+@@ -0,0 +1,166 @@
++# Provenance: `verify_width_gemm,device_name=AMD_Instinct_MI355X.json`
++
++This file sits next to the table in `sglang/kernels/ops/gemm/configs/`. It records where every row came from, how the
++rows were searched and accepted, and how to regenerate or re-check them.
++
++Snapshot described here:
++- table git blob `36d55dacfebc`, identical on both PR branch heads (z3 `1cf37b09b1a8`, g2 `f65d47e24356`)
++- last table edit `fdfea6d55` (2026-10-27)
++- 25 commits touch the table, all authored 2026-10-24 .. 2026-10-27
++
++## What the table is
++- **Scope:** per-row-count library-solution picks for BF16-input GEMMs (`out = x @ w.T`, fp32 accumulation) at the Muse
++  Spark TP8 linear shapes.
++- **Callers:** read by `sglang/kernels/ops/gemm/verify_width_gemm.py` (`width_gemm` / `width_gemm_applies`), from:
++  - `UnquantizedLinearMethod` (`srt/layers/quantization/unquant.py`)
++  - the DFlash draft (`srt/models/dflash.py`)
++  - Muse `_dense_linear` (`srt/rocm_muse_spark/model.py`)
++  - the logits processor (`srt/layers/logits_processor.py`)
++- **Keys:** `"N,K,out"`, where out is `bf16` or `f32`.
++  - Exact rows: `M -> [libtype, solution_index, tile]`. These cover the captured decode / verify widths, M = 8 x batch,
++    or 7 x batch for the draft candidate head.
++  - `_ranges`: `[lo, hi, libtype, solution_index, tile]` row-count buckets for prefill / extend widths.
++- **Contents at this snapshot:** 195 rows.
++  - 148 exact rows: 143 hipBLASLt, 4 in-tree Triton, 1 `torch` (= F.linear).
++  - 47 `_ranges` buckets: 46 hipBLASLt, 1 Triton.
++- **Gating (fail-closed):** every other (shape, M) keeps the call site's default path. The table is ignored entirely
++  unless all of these hold:
++  - `torch.cuda.get_device_name()` matches the file name (`AMD Instinct MI355X`);
++  - `torch.version.hip` equals `_meta.rocm` (`7.2.26015-fc0010cf6a`). hipBLASLt solution indices are only meaningful for
++    the build they were tuned on.
++- **Triton rows:** `libtype "triton"` rows apply only while the current stream is capturing a CUDA graph. Eager calls
++  keep the default path.
++- **Activity log:** a one-time `verify_width_gemm entry ACTIVE: N=.. K=.. M=.. <lib> sol=..` line in the server log
++  shows the table is live.
++
++## Device, shapes and data
++- **Device:** every timing and every acceptance A/B ran on **AMD Instinct MI355X** (gfx950, 256 CUs), single GPU, under
++  ROCm 7.2 (the `_meta.rocm` build).
++- **Shapes:** the per-rank (TP8) Muse Spark linears and row counts the server actually runs.
++  - Target: qkv+gate 2304x8192, o_proj 8192x1024, MoE pooler 4096x8192 / unpooler 8192x4096, verify lm_head 25256x8192
++    (f32 out).
++  - Draft: conv kernel projection 2048x8192, qkv 1280x8192, gate/up 7168x8192, down 8192x3584, candidate head
++    25256x8192 (bf16 out).
++  - Append fc shard 1024x40960 and 8192x40960.
++  - Exact M values are the captured widths. `_ranges` grids span the SP-sharded extend rows (M 448-2048; draft qkv
++    72-504).
++- **Data:** random BF16 activations and weights only (no traces, prompts or served data). This is recorded in
++  `_meta.provenance.corpus`.
++- **Timing method:**
++  - cold: rotating weight copies larger than the last-level cache, so each call streams its weight as in serving;
++  - CUDA-graph replay;
++  - each pick against the path the call site would take without the table ("seed path": F.linear / aiter tgemm /
++    aiter Triton a16w16, as dispatched at that site).
++
++## How rows were searched (tools in `benchmark/kernels/muse_spark/verify_width_gemm/`, git tree `702cf73bf518`)
++| step | tool | what it does |
++|---|---|---|
++| search, exact widths | `full_cold_sweep.py <out.jsonl> M,N,K ...` | times EVERY hipBLASLt solution of the shape cold (aiter `hipb_findallsols` / `hipb_mm`), error-gated vs an fp32 reference at 3x the default path's error; writes the seed paths' times + the 10 fastest solutions |
++| search, one-kernel picks | `single_kernel_sweep.py <out.jsonl> N,K [M ...]` | fastest solution that runs as ONE kernel (no PostGSU split-K reduce launch), kernel count from a profiler pass; vs seed and current pick |
++| search, extend buckets | `range_sweep.py <out.jsonl> N,K <tgemm/linear> <M grid>` | hot-screens all solutions per grid M, keeps the union of the top 16, then times every candidate + the seed cold at every grid M |
++| write rows | `sk_to_configs.py <table> <sk.jsonl> [min_gain]`, `range_to_configs.py <table> <range.jsonl> [min_gain]` | fold sweep output into the table (default min_gain 5%); buckets take the solution with the best worst-case ratio over the bucket ends; full-cold-sweep / deep-re-sweep picks were added from the sweep jsonl (no fold script); their timings are in the commit messages |
++| accept / re-check | `validate.py <table> [min_gain]` | A/B every row vs its call site's seed path: cold, graph replay, 3 alternating rounds in one process; rewrites the table keeping only rows that win in EVERY round (buckets: at lo, hi and a random M inside) |
++| precision audit | `err_audit.py [table]` | per row, over several seeds, error vs an fp64 reference compared with the default path's: mean / max abs-error ratio; flags mean ratio > 1.15 |
++
++**Chronology of the search** (the first rows predate the shipped tools):
++1. **10-24, first table (`77dad3ff5`, 121 exact rows).** Built with the scratch predecessors of the shipped tools (hipb_sweep / to_configs; shipped under `benchmark/` on 10-27, `57b6d1099`):
++   - a HOT screen of every hipBLASLt solution per shape, then the top 8 plus the aiter asm candidates re-timed COLD inside a graph, error-gated. Over 182 shapes this gave 91 entries.
++   - a wide cold re-sweep over 106 c64-width shapes (top 24 re-timed cold); 26 improved by more than 3%, giving 153 merged candidates.
++   - accepted at >= 10% in a cold A/B vs the call site's seed path: 121 of 153.
++2. **10-24, `2cc6fd3e6`:** 3-round independent validation kept 105 of the 121. `353fffa51` then dropped one more (draft down M=24), leaving 104.
++3. **10-25:** `full_cold_sweep.py` (EVERY solution timed cold) and `single_kernel_sweep.py` picks, plus the extend `_ranges` (`range_sweep.py`), each accepted at >= 5% (replacements >= 3% vs the previous pick).
++   - The one "top 64 re-timed cold" deep re-sweep was qkvo-gate M=192 (`f2547c801`).
++   - Then came the whole-table >= 3% re-validation (`3f32ff901`) and the asm `splitk_clean` removal (`4757f0c99`).
++4. **10-27:** in-tree Triton tiles (`9f45089c4`; capture-only per `d6eed8287`) and the draft qkv hipBLASLt buckets (`cb6003182`, `a366152c6`). The tools were shipped with `_meta.provenance` (`57b6d1099`, `fdfea6d55`).
++
++Triton rows come from the in-tree tile kernel `sglang/kernels/ops/gemm/width_triton_gemm.py`. It has fixed tiles, and
++its split-K partials are summed in ascending slice order with no atomics. They were validated with the same
++`validate.py` (3 rounds) and `err_audit.py`.
++
++## Acceptance criteria (what "a row passed" means)
++1. **Speed:** the pick beats its call site's seed path in every round of 3 independent in-process cold A/Bs (`validate.py`).
++   - First rows: 121 accepted at >= 10% (`77dad3ff5`); 104 of them survived 3-round validation (`2cc6fd3e6`, `353fffa51`).
++   - Later exact rows: by >= 5%. Rows that replace an earlier pick must also be >= 3% faster than that pick.
++   - The whole table was re-validated at >= 3% (commit `3f32ff901`).
++   - `_ranges`: >= 5% at lo, hi and a random M of every bucket.
++   - One documented exception: draft qkv 1280x8192 at M=256 is -4.6%, kept because it is no slower and has 0.49x the
++     seed path's mean error. The draft qkv buckets 72-504 are "no slower" replacements of asm rows (see `_meta.note`).
++   - A missing width means the default path was already best (or the win was < 5%), not "untuned".
++2. **Precision, class R (summation order only, NOT bitwise vs the default path):**
++   - Every pick keeps BF16 inputs, fp32 accumulation and the output dtype. Only the tile / split-K summation order
++     differs from the default path.
++   - **Max error gate:** each row's max abs error vs an fp64 reference must be <= 3x the default path's (+1e-6).
++   - **Mean error gate:** each row's mean error must be <= 1.15x the default path's (+1e-7).
++   - Triton rows are held tighter: mean <= 1.05x for BF16 out, 1.5x for f32 out.
++   - Enforced by `sglang/kernels/jit/tests/test_verify_width_gemm.py`, which is parametrized over every table row.
++   - `err_audit.py` reports mean / max ratio ~1.000 / 1.00 for the shipped rows.
++   - aiter asm `splitk_clean` kernels are EXCLUDED (commit `4757f0c99`): their mean error was 2.0-2.5x the default
++     path's, i.e. an extra BF16 rounding, not a pure reorder.
++3. **What IS bitwise (and tested):**
++   - A given row always runs the same fixed kernel, so its output does not depend on run or batch composition.
++   - Triton rows are deterministic (same inputs -> `torch.equal` outputs), and a captured call replays bitwise equal to
++     the eager tile (`test_triton_tile_is_deterministic_and_replays_as_eager`).
++   - Rows outside every bucket, other shapes and other devices provably keep the default path
++     (`test_other_shapes_keep_the_default_path`, `test_row_count_outside_every_bucket_keeps_the_default_path`).
++   - Outputs are NOT bitwise equal to the no-table path. That is the class-R disclosure for the PR.
++
++## Regenerate / re-check
++On one MI355X with the `_meta.rocm` build (aiter with hipBLASLt bindings), from the repo root:
++```bash
++D=benchmark/kernels/muse_spark/verify_width_gemm
++T=sglang/kernels/ops/gemm/configs/verify_width_gemm,device_name=AMD_Instinct_MI355X.json
++# 1. search (examples: one exact width, one extend grid)
++python $D/full_cold_sweep.py sweep.jsonl 240,2304,8192
++python $D/range_sweep.py range.jsonl 4096,8192 tgemm 448,512,576,640,704,768,896
++python $D/single_kernel_sweep.py sk.jsonl 2048,8192 8 16 56 64
++# 2. write rows (exact full-cold-sweep picks are folded by hand from sweep.jsonl)
++python $D/range_to_configs.py "$T" range.jsonl 0.05
++python $D/sk_to_configs.py "$T" sk.jsonl 0.05
++# 3. accept: 3-round cold A/B vs each call site's seed path (rewrites the table, dropping losers)
++python $D/validate.py "$T" 0.05          # whole-table no-regression check: 0.03
++# 4. precision audit, then the unit test (every row vs the default path)
++python $D/err_audit.py "$T"
++pytest -q sglang/kernels/jit/tests/test_verify_width_gemm.py
++```
++- **On another GPU or ROCm build:** write a new `device_name=<GPU>` file with its own `_meta.rocm`. Solution indices do
++  not transfer.
++- **Micro-benchmark:** `test/registered/kernels/benchmark/muse_spark/bench_verify_width_gemm.py`.
++- **Paths:** these are at the snapshot. If the test-layout move (PR item A3) relocates `kernels/jit/tests`, the test
++  path changes, not its content.
++
++## Per-row provenance
++- **What the appendix lists:** for every CURRENT row, the commit that last set its current value, with the method as
++  stated in that commit.
++- **Reading the counts:** "rows set" counts rows of TODAY's table whose value dates from that commit, not that commit's
++  table size. For example, 77dad3ff5 shipped 121 rows; 91 of today's rows still carry its picks.
++- **How it was generated:** by a small git-history walker (not shipped; stdlib + `git show`), which walks the table's 25 versions and diffs the parsed JSON. Re-run it with `git log --reverse -- <table>` plus a per-version JSON diff. The run was
++  on the PR head `1cf37b09b`; the g2 head carries the identical blob.
++- **Commits that change no row value:** validation-only passes that only removed rows:
++  - `2cc6fd3e6`: 3-round validation, 105 rows kept;
++  - `3f32ff901`: whole-table >= 3% re-validation;
++  - `4757f0c99`: asm `splitk_clean` removal;
++  - `353fffa51`: a seed path that was already faster;
++  - `d6eed8287`: an eager-only Triton bucket.
++- **Commit shas:** these are the PR-branch commits. They are cherry-picks; each message carries `(cherry picked from
++  commit ...)` with the original sha.
++- **Not in the table:** six later candidate rows, measured on MI355X on 2026-10-29 (qkv 2304x8192 @40/48/80/160, pooler
++  4096x8192 @96/256; 7-12% faster, err ratio 1.000). They were parked and are NOT in this table.
++| commit (date) | rows set | method (from the commit message) | rows: N,K,out -> M or [lo,hi] bucket (library) |
++|---|---|---|---|
++| 77dad3ff5 (2026-10-24) | 91 | gemm: verify_width_gemm per-device JSON table (device name + ROCm build gated), unit test vs the default path, micro-benchmark | 1024,40960,bf16: M=8, M=32, M=80, M=112, M=128, M=144, M=160, M=240, M=256, M=320, M=416, M=448, M=480  hipblaslt<br>1280,8192,bf16: M=320, M=352, M=384, M=416, M=448, M=480, M=512  hipblaslt<br>2048,8192,bf16: M=48  hipblaslt<br>2304,8192,bf16: M=8, M=32, M=416, M=448, M=480  hipblaslt<br>25256,8192,bf16: M=14, M=21, M=28, M=35, M=42, M=49, M=56, M=336  hipblaslt<br>25256,8192,f32: M=8, M=16, M=24, M=32, M=256, M=416  hipblaslt<br>4096,8192,bf16: M=8, M=16, M=24, M=32, M=40, M=48, M=448, M=480, M=512  hipblaslt<br>7168,8192,bf16: M=80, M=96, M=112, M=144, M=176, M=208, M=240, M=256, M=320, M=352, M=384, M=416, M=448, M=480, M=512  hipblaslt; torch<br>8192,1024,bf16: M=448  hipblaslt<br>8192,3584,bf16: M=144, M=160, M=176, M=192, M=208, M=224, M=320, M=352, M=384, M=416, M=448, M=480, M=512  hipblaslt<br>8192,4096,bf16: M=8, M=16, M=448, M=480, M=512  hipblaslt<br>8192,40960,bf16: M=112, M=320, M=352, M=384, M=416, M=448, M=480, M=512  hipblaslt |
++| 06624af10 (2026-10-25) | 6 | gemm: kp (2048x8192) single-kernel width picks (F.linear launches a PostGSU split-K reduce kernel at most captured widths; 11 entries, >=5% faster in every round of 3 independent cold A/Bs); drop (7168,8192)@40/48, which the draft MLP's Triton a16w16 dispatch  | 2048,8192,bf16: M=8, M=16, M=56, M=64, M=352, M=384  hipblaslt |
++| 097983c5b (2026-10-25) | 11 | gemm: 15 more width picks at the c64 verify widths 176-320 (TP-split fc shard, draft qkv / conv kp / down, candidate head, fp32 verify head): >=5% faster in every round of 3 independent cold A/Bs vs each call site's seed path; 125 entries | 1024,40960,bf16: M=176, M=192  hipblaslt<br>2048,8192,bf16: M=176, M=192, M=208, M=240, M=320  hipblaslt<br>25256,8192,bf16: M=224  hipblaslt<br>25256,8192,f32: M=192, M=224  hipblaslt<br>8192,40960,bf16: M=192  hipblaslt |
++| 1c27c27b9 (2026-10-25) | 1 | gemm: qkvo-gate 2304x8192 @240 (bs30, the core c64 width) width pick: a full cold sweep of all 2084 hipBLASLt solutions finds 23.3 vs 25.3 us tgemm (x62 layers); >=5% in every round of 3 independent cold A/Bs; 128 entries | 2304,8192,bf16: M=240  hipblaslt |
++| 26dff026a (2026-10-25) | 2 | gemm: width picks for the draft gate/up at M=8 (22.1 vs 25.0 us, its Triton a16w16 dispatch) and the draft down at M=80/240 (19.4 vs 21.3, 26.6 vs 29.2 us vs tgemm), >=5% in every round of 3 independent cold A/Bs | 8192,3584,bf16: M=80, M=240  hipblaslt |
++| 452e9c5de (2026-10-25) | 36 | gemm: extend row-count buckets for the prefill/extend GEMMs (STACK8): qkvo-gate 2304x8192 (7 buckets, 5-13%), o_proj 8192x1024 (6, 8-16%), MoE pooler 4096x8192 (15, 8-30%), unpooler 8192x4096 (8) over M 448-2048 (the SP-sharded extend rows; 961 distinct M in t | 2304,8192,bf16: [832,895], [960,1023], [1024,1087], [1152,1343], [1472,1535], [1664,1791], [1792,1855]  hipblaslt<br>4096,8192,bf16: [448,511], [512,575], [576,639], [704,767], [768,895], [896,959], [960,1023], [1024,1087], [1088,1151], [1152,1215], [1216,1279], [1344,1535], [1728,1919], [1920,2047], [2048,2048]  hipblaslt<br>8192,1024,bf16: [448,511], [704,767], [960,1023], [1088,1151], [1152,1279], [1280,1343]  hipblaslt<br>8192,4096,bf16: [448,511], [512,639], [704,767], [832,895], [896,959], [960,1023], [1600,1663], [1856,1919]  hipblaslt |
++| 55fca540d (2026-10-25) | 5 | gemm: full-cold-sweep picks (every hipBLASLt solution timed cold): kp @256 and draft gate/up @192 replace the previous picks (>=3% faster than them in every round of 3 independent cold A/Bs); draft qkv 1280 @208/@224 and candidate head @280 new (>=5% vs the se | 1280,8192,bf16: M=208, M=224  hipblaslt<br>2048,8192,bf16: M=256  hipblaslt<br>25256,8192,bf16: M=280  hipblaslt<br>7168,8192,bf16: M=192  hipblaslt |
++| 6d291de92 (2026-10-25) | 8 | gemm: full-cold-sweep picks at 96-160 rows (bs12-20) for the draft GEMMs: qkv 1280x8192 @96/112/144/160 and gate/up @128 new (>=5% vs tgemm), conv kp @144/160 and gate/up @160 replace the previous picks (>=3% faster than them); every round of 3 independent col | 1280,8192,bf16: M=96, M=112, M=144, M=160  hipblaslt<br>2048,8192,bf16: M=144, M=160  hipblaslt<br>7168,8192,bf16: M=128, M=160  hipblaslt |
++| 844209fa6 (2026-10-25) | 1 | gemm: candidate head 25256x8192 @182 (7 x bs26, the one captured width the sweeps had missed): 106 vs 120 us F.linear, >=5% in every round of 3 independent cold A/Bs; 127 entries | 25256,8192,bf16: M=182  hipblaslt |
++| a063b4e71 (2026-10-25) | 2 | gemm: full-cold-sweep picks at 224 rows (bs28): conv kp 2048x8192 19.9 vs 23.1 us (F.linear), draft gate/up 7168x8192 42.5 vs 45.4 us (previous pick; 55.6 tgemm); >=5% in every round of 3 independent cold A/Bs; 129 entries | 2048,8192,bf16: M=224  hipblaslt<br>7168,8192,bf16: M=224  hipblaslt |
++| add00bd01 (2026-10-25) | 4 | gemm: conv kp 2048x8192 @416/448/480/512 (bs52-64) full-cold-sweep picks: 26.8-28.4 vs 30.5-32.7 us F.linear; >=5% in every round of 3 independent cold A/Bs; 145 entries | 2048,8192,bf16: M=416, M=448, M=480, M=512  hipblaslt |
++| baef410ae (2026-10-25) | 4 | gemm: qkvo-gate 2304x8192 @96/112/128/144 (bs12-18) full-cold-sweep picks: 16.2/17.3/18.0/19.6 vs 17.7/20.5/20.6/21.0 us tgemm (x62 layers); >=5% in every round of 3 independent cold A/Bs; 136 entries | 2304,8192,bf16: M=96, M=112, M=128, M=144  hipblaslt |
++| f2547c801 (2026-10-25) | 1 | gemm: qkvo-gate 2304x8192 @192 width pick (deep cold re-sweep, top 64 re-timed cold: 20.6 vs 23.1 us tgemm; >=5% in every round of 3 independent cold A/Bs); 126 entries | 2304,8192,bf16: M=192  hipblaslt |
++| fa0db6379 (2026-10-25) | 6 | gemm: candidate head 25256x8192 full-cold-sweep picks: @7 (c1) replaces the previous pick (>=3% faster in every round), @70/84/98/112/126/140/154 (7 x bs10-22) new: 5-18% vs F.linear; 3 independent cold A/Bs each; 152 entries | 25256,8192,bf16: M=7, M=70, M=84, M=98, M=112, M=126  hipblaslt |
++| 9f45089c4 (2026-10-27) | 5 | verify_width_gemm: Triton tiles for o_proj 8192x1024 at 65-128 / 400-447 rows and the conv kernel projection at 80-128 rows | 2048,8192,bf16: M=80, M=96, M=112, M=128  triton<br>8192,1024,bf16: [65,128]  triton |
++| a366152c6 (2026-10-27) | 10 | verify_width_gemm: draft qkv 1280x8192 row buckets 72-504 on hipBLASLt (no draft width left on asm splitk_clean) | 1280,8192,bf16: [72,103], [104,135], [136,167], [168,183], [184,199], [200,295], [296,343], [344,471], [472,503], [504,504]  hipblaslt |
++| cb6003182 (2026-10-27) | 2 | verify_width_gemm: draft qkv 1280x8192 at 128 / 256 rows on hipBLASLt instead of aiter's asm splitk_clean | 1280,8192,bf16: M=128, M=256  hipblaslt |
+diff --git a/sglang/kernels/ops/gemm/configs/verify_width_gemm,device_name=AMD_Instinct_MI355X.json b/sglang/kernels/ops/gemm/configs/verify_width_gemm,device_name=AMD_Instinct_MI355X.json
+new file mode 100644
+index 00000000..36d55dac
+--- /dev/null
++++ b/sglang/kernels/ops/gemm/configs/verify_width_gemm,device_name=AMD_Instinct_MI355X.json
+@@ -0,0 +1,1117 @@
++{
++ "_meta": {
++  "rocm": "7.2.26015-fc0010cf6a",
++  "note": "per-exact-width aiter.tuned_gemm.solMap picks from cold-weight sweeps of every hipBLASLt solution (benchmark/kernels/muse_spark/verify_width_gemm); each entry beat its call site's default path by >=5% (>=10% for the first 104) in every round of 3 independent in-process A/Bs, and the whole table was re-validated at >=3%; aiter asm splitk_clean kernels are excluded (mean error 2.0-2.5x the default path: not a pure summation-order change); _ranges: extend row-count buckets, one solution per bucket, >=5% vs the seed path at lo, hi and a random M inside, in every round of 3 independent A/Bs; draft qkv 1280x8192 at M=128/256: hipBLASLt picks replace aiter's asm splitk_clean seed path (M=128 -5% in all 3 rounds; M=256 -4.6%, kept under the qkv exception: no slower and 0.49x the seed path's mean error). Triton tiles (libtype 'triton', in-tree width_triton_gemm.py, validated 3x3 >=5% on MI355X, err_audit mean ratio 1.000): o_proj 8192x1024 bucket [65,128] (worst 1.051x) vs the seed path, split-K 1 (class R: tile order); conv kernel projection 2048x8192 at M=80/96/112/128 vs the current picks (16.2/15.1/16.1/18.0 -> 13.1/13.8/14.3/14.3 us), split-K 8 with a fixed ascending-order fp32 sum (class R). Draft qkv 1280x8192 row buckets 72-504: hipBLASLt picks replacing tgemm's padded asm splitk_clean rows at every draft width without an exact entry; each bucket no slower than the seed path at lo, hi and a random M in all 3 rounds (worst 1.020x-1.352x), err_audit 1.000 vs F.linear and 0.43-0.65x the seed path's mean error.",
++  "provenance": {
++   "scripts": "benchmark/kernels/muse_spark/verify_width_gemm: full_cold_sweep.py / single_kernel_sweep.py / range_sweep.py (timing), sk_to_configs.py / range_to_configs.py (entries), validate.py (3-round in-process A/B vs the call site's default path), err_audit.py (error vs fp64 against the default path)",
++   "corpus": "shape sweep: random bf16 activations and weights at the TP8 Muse Spark linear shapes and row counts (no traces, prompts or served data)",
++   "gpu": "AMD Instinct MI355X (gfx950, 256 CUs), ROCm 7.2",
++   "date": "2026-10-24 .. 2026-10-27"
++  }
++ },
++ "1024,40960,bf16": {
++  "8": [
++   "hipblaslt",
++   439331,
++   ""
++  ],
++  "32": [
++   "hipblaslt",
++   439672,
++   ""
++  ],
++  "80": [
++   "hipblaslt",
++   439117,
++   ""
++  ],
++  "112": [
++   "hipblaslt",
++   439117,
++   ""
++  ],
++  "128": [
++   "hipblaslt",
++   439117,
++   ""
++  ],
++  "144": [
++   "hipblaslt",
++   439119,
++   ""
++  ],
++  "160": [
++   "hipblaslt",
++   439119,
++   ""
++  ],
++  "176": [
++   "hipblaslt",
++   440092,
++   ""
++  ],
++  "192": [
++   "hipblaslt",
++   440092,
++   ""
++  ],
++  "240": [
++   "hipblaslt",
++   439118,
++   ""
++  ],
++  "256": [
++   "hipblaslt",
++   439118,
++   ""
++  ],
++  "320": [
++   "hipblaslt",
++   439119,
++   ""
++  ],
++  "416": [
++   "hipblaslt",
++   440091,
++   ""
++  ],
++  "448": [
++   "hipblaslt",
++   440091,
++   ""
++  ],
++  "480": [
++   "hipblaslt",
++   439118,
++   ""
++  ]
++ },
++ "1280,8192,bf16": {
++  "96": [
++   "hipblaslt",
++   438761,
++   ""
++  ],
++  "112": [
++   "hipblaslt",
++   438761,
++   ""
++  ],
++  "128": [
++   "hipblaslt",
++   438761,
++   ""
++  ],
++  "144": [
++   "hipblaslt",
++   438757,
++   ""
++  ],
++  "160": [
++   "hipblaslt",
++   438757,
++   ""
++  ],
++  "208": [
++   "hipblaslt",
++   438829,
++   ""
++  ],
++  "224": [
++   "hipblaslt",
++   438559,
++   ""
++  ],
++  "256": [
++   "hipblaslt",
++   438954,
++   ""
++  ],
++  "320": [
++   "hipblaslt",
++   439453,
++   ""
++  ],
++  "352": [
++   "hipblaslt",
++   438765,
++   ""
++  ],
++  "384": [
++   "hipblaslt",
++   438628,
++   ""
++  ],
++  "416": [
++   "hipblaslt",
++   439119,
++   ""
++  ],
++  "448": [
++   "hipblaslt",
++   439119,
++   ""
++  ],
++  "480": [
++   "hipblaslt",
++   439119,
++   ""
++  ],
++  "512": [
++   "hipblaslt",
++   439453,
++   ""
++  ]
++ },
++ "2048,8192,bf16": {
++  "8": [
++   "hipblaslt",
++   438818,
++   ""
++  ],
++  "16": [
++   "hipblaslt",
++   438481,
++   ""
++  ],
++  "48": [
++   "hipblaslt",
++   438688,
++   ""
++  ],
++  "56": [
++   "hipblaslt",
++   439066,
++   ""
++  ],
++  "64": [
++   "hipblaslt",
++   439066,
++   ""
++  ],
++  "80": [
++   "triton",
++   0,
++   "BM128.BN64.BK128.SK8.W4.S3"
++  ],
++  "96": [
++   "triton",
++   0,
++   "BM128.BN64.BK128.SK8.W4.S3"
++  ],
++  "112": [
++   "triton",
++   0,
++   "BM128.BN64.BK128.SK8.W4.S3"
++  ],
++  "128": [
++   "triton",
++   0,
++   "BM128.BN64.BK128.SK8.W4.S3"
++  ],
++  "144": [
++   "hipblaslt",
++   438829,
++   ""
++  ],
++  "160": [
++   "hipblaslt",
++   438499,
++   ""
++  ],
++  "176": [
++   "hipblaslt",
++   438829,
++   ""
++  ],
++  "192": [
++   "hipblaslt",
++   439390,
++   ""
++  ],
++  "208": [
++   "hipblaslt",
++   438500,
++   ""
++  ],
++  "224": [
++   "hipblaslt",
++   439116,
++   ""
++  ],
++  "240": [
++   "hipblaslt",
++   438904,
++   ""
++  ],
++  "256": [
++   "hipblaslt",
++   439116,
++   ""
++  ],
++  "320": [
++   "hipblaslt",
++   439178,
++   ""
++  ],
++  "352": [
++   "hipblaslt",
++   438896,
++   ""
++  ],
++  "384": [
++   "hipblaslt",
++   438627,
++   ""
++  ],
++  "416": [
++   "hipblaslt",
++   439179,
++   ""
++  ],
++  "448": [
++   "hipblaslt",
++   439455,
++   ""
++  ],
++  "480": [
++   "hipblaslt",
++   439455,
++   ""
++  ],
++  "512": [
++   "hipblaslt",
++   439107,
++   ""
++  ]
++ },
++ "2304,8192,bf16": {
++  "8": [
++   "hipblaslt",
++   438818,
++   ""
++  ],
++  "32": [
++   "hipblaslt",
++   439308,
++   ""
++  ],
++  "96": [
++   "hipblaslt",
++   440156,
++   ""
++  ],
++  "112": [
++   "hipblaslt",
++   439648,
++   ""
++  ],
++  "128": [
++   "hipblaslt",
++   438954,
++   ""
++  ],
++  "144": [
++   "hipblaslt",
++   438171,
++   ""
++  ],
++  "192": [
++   "hipblaslt",
++   438171,
++   ""
++  ],
++  "240": [
++   "hipblaslt",
++   438628,
++   ""
++  ],
++  "416": [
++   "hipblaslt",
++   439119,
++   ""
++  ],
++  "448": [
++   "hipblaslt",
++   439119,
++   ""
++  ],
++  "480": [
++   "hipblaslt",
++   439119,
++   ""
++  ]
++ },
++ "4096,8192,bf16": {
++  "8": [
++   "hipblaslt",
++   438618,
++   ""
++  ],
++  "16": [
++   "hipblaslt",
++   438818,
++   ""
++  ],
++  "24": [
++   "hipblaslt",
++   438688,
++   ""
++  ],
++  "32": [
++   "hipblaslt",
++   439065,
++   ""
++  ],
++  "40": [
++   "hipblaslt",
++   438550,
++   ""
++  ],
++  "48": [
++   "hipblaslt",
++   438550,
++   ""
++  ],
++  "448": [
++   "hipblaslt",
++   438493,
++   ""
++  ],
++  "480": [
++   "hipblaslt",
++   439118,
++   ""
++  ],
++  "512": [
++   "hipblaslt",
++   439457,
++   ""
++  ]
++ },
++ "7168,8192,bf16": {
++  "80": [
++   "hipblaslt",
++   438420,
++   ""
++  ],
++  "96": [
++   "torch",
++   0,
++   ""
++  ],
++  "112": [
++   "hipblaslt",
++   438700,
++   ""
++  ],
++  "128": [
++   "hipblaslt",
++   438974,
++   ""
++  ],
++  "144": [
++   "hipblaslt",
++   439124,
++   ""
++  ],
++  "160": [
++   "hipblaslt",
++   439571,
++   ""
++  ],
++  "176": [
++   "hipblaslt",
++   438828,
++   ""
++  ],
++  "192": [
++   "hipblaslt",
++   439562,
++   ""
++  ],
++  "208": [
++   "hipblaslt",
++   440083,
++   ""
++  ],
++  "224": [
++   "hipblaslt",
++   440083,
++   ""
++  ],
++  "240": [
++   "hipblaslt",
++   439457,
++   ""
++  ],
++  "256": [
++   "hipblaslt",
++   439457,
++   ""
++  ],
++  "320": [
++   "hipblaslt",
++   439180,
++   ""
++  ],
++  "352": [
++   "hipblaslt",
++   439183,
++   ""
++  ],
++  "384": [
++   "hipblaslt",
++   440092,
++   ""
++  ],
++  "416": [
++   "hipblaslt",
++   440091,
++   ""
++  ],
++  "448": [
++   "hipblaslt",
++   440091,
++   ""
++  ],
++  "480": [
++   "hipblaslt",
++   440077,
++   ""
++  ],
++  "512": [
++   "hipblaslt",
++   440090,
++   ""
++  ]
++ },
++ "8192,1024,bf16": {
++  "448": [
++   "hipblaslt",
++   438986,
++   ""
++  ]
++ },
++ "8192,3584,bf16": {
++  "80": [
++   "hipblaslt",
++   439014,
++   ""
++  ],
++  "144": [
++   "hipblaslt",
++   440222,
++   ""
++  ],
++  "160": [
++   "hipblaslt",
++   440222,
++   ""
++  ],
++  "176": [
++   "hipblaslt",
++   438828,
++   ""
++  ],
++  "192": [
++   "hipblaslt",
++   438828,
++   ""
++  ],
++  "208": [
++   "hipblaslt",
++   438831,
++   ""
++  ],
++  "224": [
++   "hipblaslt",
++   438700,
++   ""
++  ],
++  "240": [
++   "hipblaslt",
++   439118,
++   ""
++  ],
++  "320": [
++   "hipblaslt",
++   438833,
++   ""
++  ],
++  "352": [
++   "hipblaslt",
++   438278,
++   ""
++  ],
++  "384": [
++   "hipblaslt",
++   438500,
++   ""
++  ],
++  "416": [
++   "hipblaslt",
++   439118,
++   ""
++  ],
++  "448": [
++   "hipblaslt",
++   438638,
++   ""
++  ],
++  "480": [
++   "hipblaslt",
++   439118,
++   ""
++  ],
++  "512": [
++   "hipblaslt",
++   439118,
++   ""
++  ]
++ },
++ "8192,4096,bf16": {
++  "8": [
++   "hipblaslt",
++   439081,
++   ""
++  ],
++  "16": [
++   "hipblaslt",
++   438754,
++   ""
++  ],
++  "448": [
++   "hipblaslt",
++   438700,
++   ""
++  ],
++  "480": [
++   "hipblaslt",
++   439118,
++   ""
++  ],
++  "512": [
++   "hipblaslt",
++   439118,
++   ""
++  ]
++ },
++ "8192,40960,bf16": {
++  "112": [
++   "hipblaslt",
++   439236,
++   ""
++  ],
++  "192": [
++   "hipblaslt",
++   439546,
++   ""
++  ],
++  "320": [
++   "hipblaslt",
++   439421,
++   ""
++  ],
++  "352": [
++   "hipblaslt",
++   439546,
++   ""
++  ],
++  "384": [
++   "hipblaslt",
++   439546,
++   ""
++  ],
++  "416": [
++   "hipblaslt",
++   438921,
++   ""
++  ],
++  "448": [
++   "hipblaslt",
++   439276,
++   ""
++  ],
++  "480": [
++   "hipblaslt",
++   439391,
++   ""
++  ],
++  "512": [
++   "hipblaslt",
++   439544,
++   ""
++  ]
++ },
++ "25256,8192,bf16": {
++  "7": [
++   "hipblaslt",
++   439083,
++   ""
++  ],
++  "14": [
++   "hipblaslt",
++   439685,
++   ""
++  ],
++  "21": [
++   "hipblaslt",
++   439668,
++   ""
++  ],
++  "28": [
++   "hipblaslt",
++   438689,
++   ""
++  ],
++  "35": [
++   "hipblaslt",
++   438692,
++   ""
++  ],
++  "42": [
++   "hipblaslt",
++   438692,
++   ""
++  ],
++  "49": [
++   "hipblaslt",
++   438692,
++   ""
++  ],
++  "56": [
++   "hipblaslt",
++   438692,
++   ""
++  ],
++  "70": [
++   "hipblaslt",
++   439293,
++   ""
++  ],
++  "84": [
++   "hipblaslt",
++   439293,
++   ""
++  ],
++  "98": [
++   "hipblaslt",
++   438974,
++   ""
++  ],
++  "112": [
++   "hipblaslt",
++   438974,
++   ""
++  ],
++  "126": [
++   "hipblaslt",
++   438974,
++   ""
++  ],
++  "182": [
++   "hipblaslt",
++   438846,
++   ""
++  ],
++  "224": [
++   "hipblaslt",
++   439553,
++   ""
++  ],
++  "280": [
++   "hipblaslt",
++   439555,
++   ""
++  ],
++  "336": [
++   "hipblaslt",
++   440068,
++   ""
++  ]
++ },
++ "25256,8192,f32": {
++  "8": [
++   "hipblaslt",
++   442262,
++   ""
++  ],
++  "16": [
++   "hipblaslt",
++   442259,
++   ""
++  ],
++  "24": [
++   "hipblaslt",
++   442247,
++   ""
++  ],
++  "32": [
++   "hipblaslt",
++   442247,
++   ""
++  ],
++  "192": [
++   "hipblaslt",
++   442133,
++   ""
++  ],
++  "224": [
++   "hipblaslt",
++   442132,
++   ""
++  ],
++  "256": [
++   "hipblaslt",
++   442131,
++   ""
++  ],
++  "416": [
++   "hipblaslt",
++   442132,
++   ""
++  ]
++ },
++ "_ranges": {
++  "2304,8192,bf16": [
++   [
++    832,
++    895,
++    "hipblaslt",
++    439179,
++    ""
++   ],
++   [
++    960,
++    1023,
++    "hipblaslt",
++    439182,
++    ""
++   ],
++   [
++    1024,
++    1087,
++    "hipblaslt",
++    439180,
++    ""
++   ],
++   [
++    1152,
++    1343,
++    "hipblaslt",
++    439183,
++    ""
++   ],
++   [
++    1472,
++    1535,
++    "hipblaslt",
++    439190,
++    ""
++   ],
++   [
++    1664,
++    1791,
++    "hipblaslt",
++    440090,
++    ""
++   ],
++   [
++    1792,
++    1855,
++    "hipblaslt",
++    438965,
++    ""
++   ]
++  ],
++  "4096,8192,bf16": [
++   [
++    448,
++    511,
++    "hipblaslt",
++    439236,
++    ""
++   ],
++   [
++    512,
++    575,
++    "hipblaslt",
++    439180,
++    ""
++   ],
++   [
++    576,
++    639,
++    "hipblaslt",
++    439184,
++    ""
++   ],
++   [
++    704,
++    767,
++    "hipblaslt",
++    439183,
++    ""
++   ],
++   [
++    768,
++    895,
++    "hipblaslt",
++    439577,
++    ""
++   ],
++   [
++    896,
++    959,
++    "hipblaslt",
++    439190,
++    ""
++   ],
++   [
++    960,
++    1023,
++    "hipblaslt",
++    439236,
++    ""
++   ],
++   [
++    1024,
++    1087,
++    "hipblaslt",
++    439237,
++    ""
++   ],
++   [
++    1088,
++    1151,
++    "hipblaslt",
++    439185,
++    ""
++   ],
++   [
++    1152,
++    1215,
++    "hipblaslt",
++    439187,
++    ""
++   ],
++   [
++    1216,
++    1279,
++    "hipblaslt",
++    439213,
++    ""
++   ],
++   [
++    1344,
++    1535,
++    "hipblaslt",
++    439240,
++    ""
++   ],
++   [
++    1728,
++    1919,
++    "hipblaslt",
++    439150,
++    ""
++   ],
++   [
++    1920,
++    2047,
++    "hipblaslt",
++    438980,
++    ""
++   ],
++   [
++    2048,
++    2048,
++    "hipblaslt",
++    439188,
++    ""
++   ]
++  ],
++  "8192,1024,bf16": [
++   [
++    65,
++    128,
++    "triton",
++    0,
++    "BM64.BN64.BK128.SK1.W8.S3"
++   ],
++   [
++    448,
++    511,
++    "hipblaslt",
++    438440,
++    ""
++   ],
++   [
++    704,
++    767,
++    "hipblaslt",
++    439356,
++    ""
++   ],
++   [
++    960,
++    1023,
++    "hipblaslt",
++    438980,
++    ""
++   ],
++   [
++    1088,
++    1151,
++    "hipblaslt",
++    439045,
++    ""
++   ],
++   [
++    1152,
++    1279,
++    "hipblaslt",
++    438310,
++    ""
++   ],
++   [
++    1280,
++    1343,
++    "hipblaslt",
++    438342,
++    ""
++   ]
++  ],
++  "8192,4096,bf16": [
++   [
++    448,
++    511,
++    "hipblaslt",
++    438976,
++    ""
++   ],
++   [
++    512,
++    639,
++    "hipblaslt",
++    438185,
++    ""
++   ],
++   [
++    704,
++    767,
++    "hipblaslt",
++    438851,
++    ""
++   ],
++   [
++    832,
++    895,
++    "hipblaslt",
++    438225,
++    ""
++   ],
++   [
++    896,
++    959,
++    "hipblaslt",
++    440090,
++    ""
++   ],
++   [
++    960,
++    1023,
++    "hipblaslt",
++    438980,
++    ""
++   ],
++   [
++    1600,
++    1663,
++    "hipblaslt",
++    438515,
++    ""
++   ],
++   [
++    1856,
++    1919,
++    "hipblaslt",
++    439306,
++    ""
++   ]
++  ],
++  "1280,8192,bf16": [
++   [
++    72,
++    103,
++    "hipblaslt",
++    438897,
++    ""
++   ],
++   [
++    104,
++    135,
++    "hipblaslt",
++    438900,
++    ""
++   ],
++   [
++    136,
++    167,
++    "hipblaslt",
++    438559,
++    ""
++   ],
++   [
++    168,
++    183,
++    "hipblaslt",
++    438628,
++    ""
++   ],
++   [
++    184,
++    199,
++    "hipblaslt",
++    438559,
++    ""
++   ],
++   [
++    200,
++    295,
++    "hipblaslt",
++    438628,
++    ""
++   ],
++   [
++    296,
++    343,
++    "hipblaslt",
++    439453,
++    ""
++   ],
++   [
++    344,
++    471,
++    "hipblaslt",
++    439119,
++    ""
++   ],
++   [
++    472,
++    503,
++    "hipblaslt",
++    439184,
++    ""
++   ],
++   [
++    504,
++    504,
++    "hipblaslt",
++    438307,
++    ""
++   ]
++  ]
++ }
++}
+\ No newline at end of file
+diff --git a/sglang/kernels/ops/gemm/resolved_a16w16.py b/sglang/kernels/ops/gemm/resolved_a16w16.py
+new file mode 100644
+index 00000000..65ba5899
+--- /dev/null
++++ b/sglang/kernels/ops/gemm/resolved_a16w16.py
+@@ -0,0 +1,36 @@
++"""aiter tgemm.mm's pick for one (M, N, K), resolved once and called directly.
++
++tgemm.mm (aiter/tuned_gemm.py gemm_a16w16) looks the tuned config up on every call (an lru_cache keyed on stringified
++dtypes), goes through its torch.compile guard wrapper and checks AITER_TUNE_GEMM. The kernel and its arguments only
++depend on the shape, so eager callers that run the same GEMM many times per forward (prefill passes launch ~250
++unquantized GEMMs) can resolve the backend call once: the same function with the same arguments runs, so the result is
++bitwise the same; only the per-call host work goes away (~5 us of ~18 us per call on MI355X).
++"""
++
++from __future__ import annotations
++
++import os
++from typing import Callable, Optional
++
++import torch
++
++
++def resolve_tgemm(m: int, weight: torch.Tensor, dtype: torch.dtype) -> Optional[Callable[[torch.Tensor], torch.Tensor]]:
++    """fn(x) == tgemm.mm(x, weight, None, otype=dtype) for 2-D bf16/fp16 x of m rows, or None where the direct call
++    would not be the same (shape tuning on, a preshuffled weight)."""
++    if int(os.environ.get("AITER_TUNE_GEMM", "0")) or getattr(weight, "is_shuffled", False) is True:
++        return None
++    from aiter import tuned_gemm
++
++    n, k = weight.shape
++    config = tuned_gemm.get_GEMM_A16W16_config(
++        M=m, N=n, K=k, bias=False, dtype=str(dtype), otype=str(dtype), scaleAB=False, bpreshuffle=False
++    )
++    solfunc = tuned_gemm.solMap[config["libtype"]]
++    solidx = config["solidx"]
++
++    def run(x: torch.Tensor) -> torch.Tensor:
++        out = solfunc(x, weight, solidx, None, dtype, None, None, None, False, config=config)
++        return out if out.dtype == dtype else out.to(dtype)
++
++    return run
+diff --git a/sglang/kernels/ops/gemm/router_gemm_bf16x3.py b/sglang/kernels/ops/gemm/router_gemm_bf16x3.py
+new file mode 100644
+index 00000000..ba2eaeaa
+--- /dev/null
++++ b/sglang/kernels/ops/gemm/router_gemm_bf16x3.py
+@@ -0,0 +1,131 @@
++"""Prefill-width router logits GEMM: fp32 W split into three bf16 terms in-kernel.
++
++The eager prefill path is ``hidden.float()`` + a hipBLASLt FP32 GEMM. Here each W tile is
++decomposed as W = hi + mid + lo (RNE bf16 residues; bitwise-exact reconstruction for fp32
++values away from the denormal range, since 3 x 8 mantissa bits cover fp32's 24) and the
++three bf16 x bf16 dots accumulate in fp32 at MFMA BF16 rate. bf16 products are exact in
++fp32, so only the K summation order differs from the FP32 GEMM, as with the tuned path.
++
++Sized for the SP-shard prefill widths (M 433..16384; the tuned table and the GEMV cover
++the smaller widths). Returns None on unsupported inputs so the caller keeps its path.
++"""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.triton_fast_launch import fast_launch
++
++# The verify widths the tuned table misses (416..512) regress on this kernel
++# (x0.73-0.76 vs hipBLASLt xf32); only the SP-shard prefill widths win (x1.4).
++ROUTER_BF16X3_MIN_M = 1024
++
++
++@fast_launch
++@triton.jit
++def _router_bf16x3_partial(
++    X,
++    W,
++    P,
++    M,
++    stride_xm,
++    stride_wk,
++    K: tl.constexpr,
++    N: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++):
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    pid_m = tl.program_id(2)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_k = tl.arange(0, BLOCK_K)
++    m_mask = offs_m < M
++    k0 = pid_k * (K // SPLIT_K)
++    x_ptrs = X + offs_m[:, None].to(tl.int64) * stride_xm + (k0 + offs_k)[None, :]
++    w_ptrs = W + (k0 + offs_k)[:, None].to(tl.int64) * stride_wk + offs_n[None, :]
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(0, K // SPLIT_K, BLOCK_K):
++        x = tl.load(x_ptrs, mask=m_mask[:, None], other=0.0)
++        w = tl.load(w_ptrs)
++        hi = w.to(tl.bfloat16)
++        r = w - hi.to(tl.float32)
++        mid = r.to(tl.bfloat16)
++        lo = (r - mid.to(tl.float32)).to(tl.bfloat16)
++        acc = tl.dot(x, hi, acc)
++        acc = tl.dot(x, mid, acc)
++        acc = tl.dot(x, lo, acc)
++        x_ptrs += BLOCK_K
++        w_ptrs += BLOCK_K * stride_wk
++    tl.store(
++        P
++        + pid_k * (M * N)
++        + offs_m[:, None].to(tl.int64) * N
++        + offs_n[None, :],
++        acc,
++        mask=m_mask[:, None],
++    )
++
++
++@fast_launch
++@triton.jit
++def _router_bf16x3_reduce(P, OUT, MN, SPLIT_K: tl.constexpr, BLOCK: tl.constexpr):
++    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = i < MN
++    acc = tl.zeros((BLOCK,), dtype=tl.float32)
++    for k in tl.static_range(SPLIT_K):
++        acc += tl.load(P + k * MN + i, mask=mask, other=0.0)
++    tl.store(OUT + i, acc, mask=mask)
++
++
++def router_gemm_bf16x3_supported(x: torch.Tensor, w: torch.Tensor) -> bool:
++    return (
++        x.dim() == 2
++        and x.dtype == torch.bfloat16
++        and x.shape[0] >= ROUTER_BF16X3_MIN_M
++        and x.stride(1) == 1
++        and w.dtype == torch.float32
++        and w.dim() == 2
++        and w.stride(1) == 1
++        and w.shape[0] == x.shape[1]
++        and w.shape[0] % 512 == 0
++        and w.shape[1] % 128 == 0
++    )
++
++
++def router_gemm_bf16x3(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
++    """x: [M, K] bf16 (row stride free), w: [K, N] fp32 contiguous rows. Returns fp32 [M, N]."""
++    M, K = x.shape
++    N = w.shape[1]
++    # MI355X sweep winner at the 1712/2048-row SP-shard widths: 66 us vs 90-93 us
++    # eager xf32 (sweep: test/registered/kernels/benchmark/muse_spark/bench_router_gemm_bf16x3.py).
++    BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K = 64, 128, 64, 8
++    part = torch.empty((SPLIT_K, M, N), dtype=torch.float32, device=x.device)
++    out = torch.empty((M, N), dtype=torch.float32, device=x.device)
++    if M == 0:
++        return out
++    grid = (N // BLOCK_N, SPLIT_K, triton.cdiv(M, BLOCK_M))
++    _router_bf16x3_partial[grid](
++        x,
++        w,
++        part,
++        M,
++        x.stride(0),
++        w.stride(0),
++        K=K,
++        N=N,
++        BLOCK_M=BLOCK_M,
++        BLOCK_N=BLOCK_N,
++        BLOCK_K=BLOCK_K,
++        SPLIT_K=SPLIT_K,
++        num_warps=4,
++    )
++    _router_bf16x3_reduce[(triton.cdiv(M * N, 1024),)](
++        part, out, M * N, SPLIT_K, 1024, num_warps=4
++    )
++    return out
+diff --git a/sglang/kernels/ops/gemm/verify_width_gemm.py b/sglang/kernels/ops/gemm/verify_width_gemm.py
+new file mode 100644
+index 00000000..e8b23c90
+--- /dev/null
++++ b/sglang/kernels/ops/gemm/verify_width_gemm.py
+@@ -0,0 +1,162 @@
++"""Per-width library solution picks for BF16 GEMMs at decode/verify and extend row counts.
++
++Decode graphs run each linear at a few fixed row counts (M = draft tokens x captured
++batch size), and prefill/extend runs it at whatever row count the batch has. For these
++shapes the default library pick varies a lot with M: aiter's tgemm falls back to other
++models' rows through a padded-M lookup (or to torch at untuned M), and hipBLASLt's
++heuristic often adds a split-K reduce kernel or picks a tile that leaves CUs idle.
++
++A per-device JSON table (configs/verify_width_gemm,device_name=<GPU>.json) lists, per
++(N, K, output dtype):
++  * exact row counts M -> (libtype, solution index, asm kernel name), the fastest entry
++    of aiter's solution set at that M (captured decode/verify widths), and
++  * under "_ranges", row-count buckets [lo, hi] -> one solution chosen over a grid of
++    M inside the bucket (extend widths, which take arbitrary values).
++Each entry was measured with cold weights against the call site's default path. Every
++other shape, row count, device, or ROCm build keeps the caller's default path. The
++picks are library GEMMs with fp32 accumulation: only the tile and split-K summation
++order differ from the default path. An entry of libtype "triton" names a tile of the
++in-tree Triton GEMM instead (width_triton_gemm.py; third field e.g. "BM64.BN64.BK128.SK1.W8.S3"),
++for widths where no library solution comes close (fp32 accumulation as well); those rows apply to
++graph-captured calls only.
++"""
++
++import bisect
++import functools
++import json
++import logging
++import os
++
++import torch
++
++from sglang.kernels.ops.gemm.width_triton_gemm import (
++    parse_tile,
++    tile_applies,
++    triton_width_gemm,
++)
++
++from sglang.srt.utils.active_log import log_once, seen as _proof_seen
++
++logger = logging.getLogger(__name__)
++_CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
++_OUT = {torch.bfloat16: "bf16", torch.float32: "f32"}
++
++
++def _key(key: str):
++    n, k, out = key.split(",")
++    return int(n), int(k), out
++
++
++@functools.cache
++def _tables() -> tuple:
++    """({(N, K, out): {M: entry}}, {(N, K, out): (los, his, entries)}) for this GPU."""
++    if not torch.version.hip or not torch.cuda.is_available():
++        return {}, {}
++    name = torch.cuda.get_device_name().replace(" ", "_")
++    path = os.path.join(_CONFIG_DIR, f"verify_width_gemm,device_name={name}.json")
++    if not os.path.exists(path):
++        return {}, {}
++    with open(path) as f:
++        raw = json.load(f)
++    # hipBLASLt solution indices are only meaningful for the build they were tuned on.
++    if raw.get("_meta", {}).get("rocm") != torch.version.hip:
++        return {}, {}
++    exact = {
++        _key(key): {int(m): tuple(e) for m, e in by_m.items() if _valid(key, e)}
++        for key, by_m in raw.items()
++        if not key.startswith("_")
++    }
++    ranges = {}
++    for key, buckets in raw.get("_ranges", {}).items():
++        buckets = sorted(
++            (int(lo), int(hi), tuple(e)) for lo, hi, *e in buckets if _valid(key, e)
++        )
++        ranges[_key(key)] = (
++            [b[0] for b in buckets],
++            [b[1] for b in buckets],
++            [b[2] for b in buckets],
++        )
++    return exact, ranges
++
++
++def _valid(key: str, entry) -> bool:
++    """False (with a warning) for a "triton" row whose tile spec is malformed: that row keeps the default path."""
++    if entry[0] != "triton":
++        return True
++    try:
++        parse_tile(entry[2])
++    except ValueError:
++        logger.warning(
++            "verify_width_gemm: ignoring %s row with bad tile %r", key, entry[2]
++        )
++        return False
++    return True
++
++
++def _table() -> dict:
++    """{(N, K, out): {M: (libtype, solution index, asm kernel name)}}: the exact-width entries."""
++    return _tables()[0]
++
++
++def _lookup(n: int, k: int, out, m: int):
++    exact, ranges = _tables()
++    entry = exact.get((n, k, out), {}).get(m)
++    if entry is not None:
++        return entry
++    buckets = ranges.get((n, k, out))
++    if buckets is None:
++        return None
++    los, his, entries = buckets
++    i = bisect.bisect_right(los, m) - 1
++    return entries[i] if i >= 0 and m <= his[i] else None
++
++
++def width_gemm_applies(
++    x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16
++) -> bool:
++    if not (
++        x.dim() == 2
++        and x.dtype == torch.bfloat16
++        and weight.dtype == torch.bfloat16
++        and x.is_contiguous()
++        and weight.is_contiguous()
++        and weight.dim() == 2
++    ):
++        return False
++    entry = _lookup(*weight.shape, _OUT.get(out_dtype), x.shape[0])
++    if entry is None:
++        return False
++    if entry[0] == "triton":
++        # Graph-captured calls only (the served decode / verify widths): an eager call (prefill / extend) keeps the
++        # call site's C++-launched library path, whose host cost per launch is lower than the Triton launcher's.
++        return (
++            torch.cuda.is_current_stream_capturing()
++            and x.shape[1] == weight.shape[1]
++            and tile_applies(entry[2], *weight.shape)
++        )
++    return True
++
++
++def width_gemm(
++    x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16
++) -> torch.Tensor:
++    """y = x @ weight.T with the picked solution; call only when width_gemm_applies."""
++    libtype, solidx, kernel = _lookup(*weight.shape, _OUT[out_dtype], x.shape[0])
++    if not _proof_seen("verify_width_gemm"):
++        # one-time path-active line (first table entry used)
++        log_once(
++            "verify_width_gemm",
++            "verify_width_gemm entry ACTIVE: N=%d K=%d M=%d %s sol=%s%s",
++            weight.shape[0],
++            weight.shape[1],
++            x.shape[0],
++            libtype,
++            solidx,
++            f" {kernel}" if kernel else "",
++        )
++    if libtype == "triton":
++        return triton_width_gemm(x, weight, kernel, out_dtype)
++    from aiter.tuned_gemm import solMap
++
++    config = {"kernelName": kernel, "splitK": None}
++    return solMap[libtype](x, weight, solidx, None, out_dtype, config=config)
+diff --git a/sglang/kernels/ops/gemm/width_triton_gemm.py b/sglang/kernels/ops/gemm/width_triton_gemm.py
+new file mode 100644
+index 00000000..8474d2b7
+--- /dev/null
++++ b/sglang/kernels/ops/gemm/width_triton_gemm.py
+@@ -0,0 +1,156 @@
++"""Triton BF16 GEMM tiles for verify_width_gemm table entries of libtype "triton".
++
++y = x @ weight.T for a BF16 x [M, K] and an nn.Linear weight [N, K], fp32 accumulation and one rounding to the
++output dtype. An entry's third field names the tile, e.g. "BM64.BN64.BK128.SK1.W8.S3":
++
++  * BM x BN output tile per program, BK-wide K steps, W warps, S pipeline stages;
++  * SK = 1: one launch, each program sweeps the whole K and stores the rounded tile;
++  * SK > 1: each of SK programs per tile sweeps one K slice into fp32 partials [SK, M, N], and a second launch sums
++    them in ascending slice order (fixed order, no atomics) and rounds once.
++
++Only the fp32 summation order differs from the library paths (rounding-order class R). Measured on MI355X against
++the call-site paths with cold weights (e.g. the attention o_proj [M, 1024] x [8192, 1024]^T at 80..256 verify rows:
++9.2-12.7 -> 6.5-9.3 us per layer).
++
++The first call per (tile, shape) compiles the kernels: the CUDA graph runner's eager warm-up makes that call before
++any capture, as with every other Triton kernel on these paths.
++"""
++
++import functools
++import logging
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.triton_fast_launch import fast_launch
++
++from sglang.srt.utils.active_log import log_once, seen as _proof_seen
++
++logger = logging.getLogger(__name__)
++
++_OUT_TL = {torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}
++_WARPS = (1, 2, 4, 8, 16)
++
++
++# Row counts are not specialized on (no per-M variants: one compiled kernel per tile and shape).
++@fast_launch
++@triton.jit(do_not_specialize=["M"])
++def _width_gemm_tile(
++    X,
++    W,
++    P,
++    M,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++    SK: tl.constexpr,
++    OUT: tl.constexpr,
++):
++    pn, pm, pk = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++    m = pm * BM + tl.arange(0, BM)
++    n = pn * BN + tl.arange(0, BN)
++    k = pk * (K // SK) + tl.arange(0, BK)
++    xp = X + m[:, None] * K + k[None, :]
++    wp = W + n[None, :] * K + k[:, None]
++    acc = tl.zeros((BM, BN), tl.float32)
++    for _ in range(K // SK // BK):
++        a = tl.load(xp, m[:, None] < M, other=0)
++        b = tl.load(wp, cache_modifier=".cg")  # every weight byte is read once
++        acc = tl.dot(a, b, acc)
++        xp += BK
++        wp += BK
++    if SK == 1:
++        tl.store(P + m[:, None] * N + n[None, :], acc.to(OUT), m[:, None] < M)
++    else:
++        tl.store(P + pk * M * N + m[:, None] * N + n[None, :], acc, m[:, None] < M)
++
++
++@fast_launch
++@triton.jit(do_not_specialize=["MN"])
++def _width_gemm_sum(P, Y, MN, SK: tl.constexpr, B: tl.constexpr, OUT: tl.constexpr):
++    i = tl.program_id(0) * B + tl.arange(0, B)
++    mask = i < MN
++    s = tl.load(P + i, mask, other=0.0)
++    for j in tl.static_range(1, SK):  # ascending slice order
++        s += tl.load(P + j * MN + i, mask, other=0.0)
++    tl.store(Y + i, s.to(OUT), mask)
++
++
++def _pow2_at_least_16(v: int) -> bool:
++    return v >= 16 and v & (v - 1) == 0
++
++
++@functools.lru_cache(maxsize=None)
++def parse_tile(spec: str) -> tuple:
++    """(BM, BN, BK, SK, warps, stages) of an entry such as "BM64.BN64.BK128.SK1.W8.S3"; ValueError if malformed
++    (BM / BN / BK powers of two >= 16, W in 1..16 as a power of two, SK >= 1, S >= 1).
++    """
++    fields = {}
++    for part in spec.split("."):
++        name = part.rstrip("0123456789")
++        digits = part[len(name) :]
++        if not name or not digits or name in fields:
++            raise ValueError(f"bad triton tile spec {spec!r}")
++        fields[name] = int(digits)
++    if sorted(fields) != ["BK", "BM", "BN", "S", "SK", "W"]:
++        raise ValueError(f"bad triton tile spec {spec!r}")
++    bm, bn, bk, sk, warps, stages = (
++        fields[f] for f in ("BM", "BN", "BK", "SK", "W", "S")
++    )
++    if not (
++        all(_pow2_at_least_16(v) for v in (bm, bn, bk))
++        and warps in _WARPS
++        and sk >= 1
++        and stages >= 1
++    ):
++        raise ValueError(f"bad triton tile spec {spec!r}")
++    return bm, bn, bk, sk, warps, stages
++
++
++def tile_applies(spec: str, n: int, k: int) -> bool:
++    """Whether the tile divides the weight shape [N, K] (False for a malformed spec)."""
++    try:
++        _, bn, bk, sk, _, _ = parse_tile(spec)
++    except ValueError:
++        return False
++    return n % bn == 0 and k % (sk * bk) == 0
++
++
++def triton_width_gemm(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    spec: str,
++    out_dtype: torch.dtype = torch.bfloat16,
++) -> torch.Tensor:
++    """y = x @ weight.T with the named tile (fp32 accumulation, one rounding to ``out_dtype``)."""
++    assert x.dim() == 2 and weight.dim() == 2 and x.shape[1] == weight.shape[1], (
++        x.shape,
++        weight.shape,
++    )
++    assert x.dtype == weight.dtype == torch.bfloat16 and out_dtype in _OUT_TL
++    assert x.is_contiguous() and weight.is_contiguous()
++    m, k = x.shape
++    n = weight.shape[0]
++    bm, bn, bk, sk, warps, stages = parse_tile(spec)
++    assert tile_applies(spec, n, k), (spec, n, k)
++    assert m * k < 2**31 and sk * m * n < 2**31  # int32 offsets in the kernels
++    if not _proof_seen("width_triton_gemm"):  # one-time path-active line
++        log_once("width_triton_gemm", "[width_triton_gemm] ACTIVE: [M, %d] x [%d, %d]^T, tile %s, first M=%d", k, n, k, spec, m)
++    y = torch.empty((m, n), device=x.device, dtype=out_dtype)
++    if m == 0:
++        return y
++    out = _OUT_TL[out_dtype]
++    grid = (n // bn, triton.cdiv(m, bm), sk)
++    opts = dict(num_warps=warps, num_stages=stages, matrix_instr_nonkdim=16)
++    if sk == 1:
++        _width_gemm_tile[grid](x, weight, y, m, n, k, bm, bn, bk, 1, out, **opts)
++        return y
++    partials = torch.empty((sk, m, n), device=x.device, dtype=torch.float32)
++    _width_gemm_tile[grid](x, weight, partials, m, n, k, bm, bn, bk, sk, out, **opts)
++    _width_gemm_sum[(triton.cdiv(m * n, 1024),)](
++        partials, y, m * n, sk, 1024, out, num_warps=4
++    )
++    return y
+diff --git a/sglang/srt/layers/logits_processor.py b/sglang/srt/layers/logits_processor.py
+index 19fd6e8e..61816868 100644
+--- a/sglang/srt/layers/logits_processor.py
++++ b/sglang/srt/layers/logits_processor.py
+@@ -33,6 +33,7 @@ from sglang.kernels.ops.activation.softcap import (
+     softcap_row_argmax,
+     softcap_to_float32_logits,
+ )
++from sglang.kernels.ops.gemm.verify_width_gemm import width_gemm, width_gemm_applies
+ from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
+ from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
+ from sglang.srt.environ import envs
+@@ -1079,7 +1080,11 @@ class LogitsProcessor(nn.Module):
+                     and hidden_states.dtype == lm_head.weight.dtype
+                     and hidden_states.dtype in (torch.float16, torch.bfloat16)
+                 )
+-                if use_mm_out_dtype:
++                if use_mm_out_dtype and width_gemm_applies(
++                    hidden_states, lm_head.weight, torch.float32
++                ):
++                    logits = width_gemm(hidden_states, lm_head.weight, torch.float32)
++                elif use_mm_out_dtype:
+                     logits = torch.mm(
+                         hidden_states,
+                         lm_head.weight.T,
+diff --git a/sglang/srt/layers/quantization/unquant.py b/sglang/srt/layers/quantization/unquant.py
+index 18710111..ee59fc9c 100644
+--- a/sglang/srt/layers/quantization/unquant.py
++++ b/sglang/srt/layers/quantization/unquant.py
+@@ -49,6 +49,7 @@ from sglang.srt.utils import (
+     set_weight_attrs,
+     use_intel_amx_backend,
+ )
++from sglang.srt.utils.active_log import log_active
+ from sglang.srt.utils.custom_op import register_custom_op
+ 
+ if TYPE_CHECKING:
+@@ -75,12 +76,18 @@ if _use_aiter:
+     from aiter.ops.triton.gemm_a16w16 import gemm_a16w16 as _aiter_triton_a16w16
+     from aiter.tuned_gemm import tgemm
+ 
++    from sglang.kernels.ops.gemm.resolved_a16w16 import resolve_tgemm
++
+ if _is_gfx95:
+     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+         prepare_tiled_weight,
+         tiled_gemm,
+         tiled_gemm_applies,
+     )
++    from sglang.kernels.ops.gemm.verify_width_gemm import (
++        width_gemm,
++        width_gemm_applies,
++    )
+ 
+ # Route supported decode shapes that are absent from the tuned table.
+ _A16W16_TRITON_MAX_K = 2048
+@@ -92,7 +99,7 @@ _A16W16_TRITON_NARROW_K_MAX_M = 512
+ # (the ROCm Muse Spark model registers its attention O projection and its DFlash
+ # draft's MLP; see register_gfx950_unquantized_gemm_shapes):
+ # * weight shapes (N, K) whose 17..64-row GEMMs run from a tile-contiguous copy
+-#   made in process_weights_after_loading (SGLANG_MUSE_DENSE_TILED);
++#   made in process_weights_after_loading;
+ # * exact (M, N, K) GEMMs routed to the aiter Triton a16w16 kernel (wide K, where
+ #   the tuned table's pick for the padded M is slower).
+ _gfx950_tiled_weight_shapes: set = set()
+@@ -109,6 +116,31 @@ def register_gfx950_unquantized_gemm_shapes(
+     _gfx950_triton_a16w16_shapes.update(tuple(s) for s in triton_a16w16)
+ 
+ 
++def _resolved_aiter_gemm(layer: torch.nn.Module, x: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
++    """The aiter branch's choice for this layer and x (width table, Triton a16w16 or tgemm's tuned pick), made once
++    per (rows, dtype, contiguity, capture) and replayed: the same call with the same arguments, without the per-call
++    table lookups. Bias-free 2-D calls only."""
++    weight = layer.weight
++    key = (x.shape[0], x.dtype, x.is_contiguous(), torch.cuda.is_current_stream_capturing(), weight.data_ptr())
++    cache = layer.__dict__.setdefault("_resolved_aiter_gemm", {})
++    fn = cache.get(key)
++    if fn is not None:
++        return fn
++    if len(cache) >= 4096:  # widths seen by one layer; bounded for long-running servers
++        cache.clear()
++    if _is_gfx95 and width_gemm_applies(x, weight):
++        fn = lambda t: width_gemm(t, weight)  # noqa: E731
++    elif _is_gfx95 and _prefer_triton_a16w16(x, weight):
++        fn = lambda t: _aiter_triton_a16w16(t, weight, None, dtype=t.dtype)  # noqa: E731
++    else:
++        fn = resolve_tgemm(x.shape[0], weight, x.dtype) or (
++            lambda t: tgemm.mm(t, weight, None, otype=t.dtype)  # noqa: E731
++        )
++    cache[key] = fn
++    log_active("aiter linear dispatch replay (resolved per rows)", x.shape[0])
++    return fn
++
++
+ def _prefer_triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> bool:
+     """Return whether the Triton BF16 path supports this decode shape."""
+     if x.dim() != 2 or weight.dim() != 2:
+@@ -594,7 +626,6 @@ class UnquantizedLinearMethod(LinearMethodBase):
+         if (
+             _is_gfx95
+             and _gfx950_tiled_weight_shapes
+-            and envs.SGLANG_MUSE_DENSE_TILED.get()
+             and type(layer.weight.data) is torch.Tensor
+             and tuple(layer.weight.shape) in _gfx950_tiled_weight_shapes
+         ):
+@@ -625,6 +656,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
+             return output
+ 
+         elif _use_aiter and type(layer.weight.data) is torch.Tensor:
++            if bias is None and x.dim() == 2 and not torch.compiler.is_compiling():
++                return _resolved_aiter_gemm(layer, x)(x)
++            if _is_gfx95 and bias is None and width_gemm_applies(x, layer.weight):
++                return width_gemm(x, layer.weight)
+             if _is_gfx95 and _prefer_triton_a16w16(x, layer.weight):
+                 return _aiter_triton_a16w16(x, layer.weight, bias, dtype=x.dtype)
+             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
+diff --git a/sglang/srt/models/dflash.py b/sglang/srt/models/dflash.py
+index 52e90a21..03220dcb 100644
+--- a/sglang/srt/models/dflash.py
++++ b/sglang/srt/models/dflash.py
+@@ -46,7 +46,7 @@ from sglang.srt.speculative.dflash_utils import (
+     is_nemotron_35_draft_config,
+     parse_dflash_draft_config,
+ )
+-from sglang.srt.utils import is_npu, set_weight_attrs
++from sglang.srt.utils import is_hip, is_npu, set_weight_attrs
+ from sglang.srt.utils.common import get_compiler_backend
+ from sglang.srt.utils.hf_transformers_utils import get_rope_config
+ 
+@@ -93,8 +93,11 @@ def _project_candidate_logits(
+ ) -> torch.Tensor:
+     """Project draft hiddens through the target head, restricted to the org vocab."""
+     if not use_quant_head:
+-        weight = lm_head.weight
+-        return torch.matmul(hidden.to(weight.dtype), weight[:num_org].T)
++        weight = lm_head.weight[:num_org]
++        hidden = hidden.to(weight.dtype)
++        if _is_hip and width_gemm_applies(hidden, weight):
++            return width_gemm(hidden, weight)
++        return torch.matmul(hidden, weight.T)
+     # A packed weight can't be row-sliced to the org vocab like the dense path,
+     # and flashinfer's radix top-k rejects the crop view (non-contiguous), so
+     # mask the padded tail out of the top-k instead.
+@@ -547,7 +550,12 @@ class DFlashGroupedConv(nn.Module):
+         )
+ 
+     def prepare(self, hidden_states: torch.Tensor):
+-        coefficients = self.kernel_projection(hidden_states).reshape(
++        weight = self.kernel_projection.weight
++        if _is_hip and width_gemm_applies(hidden_states, weight):
++            projected = width_gemm(hidden_states, weight)
++        else:
++            projected = self.kernel_projection(hidden_states)
++        coefficients = projected.reshape(
+             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
+         )
+         return (
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index f01a5ebd..e7623118 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -24,11 +24,9 @@ import torch
+ import torch.nn.functional as F
+ from torch import nn
+ 
+-from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import LAYOUT as TILED_GEMM_LAYOUT
+-from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+-    prepare_tiled_weight,
+-    tiled_gemm,
+-    tiled_gemm_applies,
++from sglang.kernels.ops.gemm.router_gemm_bf16x3 import (
++    router_gemm_bf16x3,
++    router_gemm_bf16x3_supported,
+ )
+ from sglang.kernels.ops.gemm.router_gemm_fp32 import (
+     router_gemm_tuned,
+@@ -323,17 +321,30 @@ _tgemm = None
+ # tuned BF16 GEMM (searched hipBLASLt solutions); the FP32 router runs a tuned
+ # split-K GEMM (configs in kernels/ops/gemm/configs).
+ _DENSE_TUNED = envs.SGLANG_MUSE_DENSE_TUNED.get()
+-# Tiled 17..64-row GEMMs: the pooler here, unquantized linear layers through
+-# register_gfx950_unquantized_gemm_shapes (the O projection, the DFlash draft MLP).
+-_DENSE_TILED = envs.SGLANG_MUSE_DENSE_TILED.get()
+-# The DFlash draft's gate/up and down GEMMs at the measured M = 24 (TP8) on the
+-# aiter Triton a16w16 kernel instead of the tuned table's padded-M pick.
+-_DRAFT_TRITON_A16W16_GEMMS = ((24, 7168, 8192), (24, 8192, 3584))
++# Prefill-width FP32 router via three bf16 MFMA terms (W = hi + mid + lo), for the
++# SP-shard widths above the tuned table.
++_ROUTER_BF16X3 = True
++# The DFlash draft's gate/up and down GEMMs (TP8 shards) at up to 64 rows on the
++# aiter Triton a16w16 kernel: faster than the tuned table's padded-M pick at every
++# captured width up to 64 rows on MI355X (gate/up 22.3-28.4 vs 25.7-33.6 us,
++# down 12.0-15.7 vs 13.0-18.1 us); wider rows keep the default path.
++_DRAFT_TRITON_A16W16_MAX_M = 64
++_DRAFT_TRITON_A16W16_GEMMS = tuple(
++    (m, n, k)
++    for n, k in ((7168, 8192), (8192, 3584))
++    for m in range(1, _DRAFT_TRITON_A16W16_MAX_M + 1)
++)
+ # Unpooler GEMM fused with the next FFN boundary's norms at decode / verify widths.
+ _FUSED_UNPOOL_BOUNDARY = envs.SGLANG_MUSE_FUSED_UNPOOL_BOUNDARY.get()
+ _dense_tuned_logged: set = set()
+ 
+ 
++def _note_router_bf16x3(rows: int) -> None:
++    """One-time path-active line for the prefill bf16x3 router GEMM, at its first use."""
++    if not _proof_seen("router_bf16x3"):
++        log_once("router_bf16x3", "Muse router bf16x3 GEMM ACTIVE (rows=%d)", rows)
++
++
+ def _log_dense_tuned(kind: str, key) -> None:
+     if key not in _dense_tuned_logged:
+         _dense_tuned_logged.add(key)
+@@ -390,9 +401,74 @@ def _aiter_tuned_moe_projections() -> frozenset:
+ 
+ 
+ def _dense_linear(x: torch.Tensor, linear: nn.Linear, max_m: int) -> torch.Tensor:
+-    tiled = getattr(linear, "small_m_tiled_weight", None)
+-    if tiled is not None and linear.bias is None and tiled_gemm_applies(x, tiled):
+-        return tiled_gemm(x, tiled, *linear.weight.shape)
++    if linear.bias is None and x.dim() == 2 and not torch.compiler.is_compiling():
++        return _resolved_dense_linear(x, linear, max_m)(x)
++    return _dense_linear_dispatch(x, linear, max_m)
++
++
++def _resolved_dense_linear(x: torch.Tensor, linear: nn.Linear, max_m: int):
++    """_dense_linear_dispatch's choice for this linear and x, made once per (rows, dtype, contiguity, capture) and
++    replayed: the same call with the same arguments (tgemm's tuned pick resolved to its backend call), without the
++    per-call table lookups."""
++    weight = linear.weight
++    key = (x.shape[0], x.dtype, x.is_contiguous(), torch.cuda.is_current_stream_capturing(), weight.data_ptr(), max_m)
++    cache = linear.__dict__.setdefault("_resolved_dense_linear", {})
++    fn = cache.get(key)
++    if fn is not None:
++        return fn
++    if len(cache) >= 4096:
++        cache.clear()
++    if width_gemm_applies(x, weight):
++        fn = lambda t: width_gemm(t, weight)  # noqa: E731
++    elif _dense_tuned_applies(x, linear):
++        shape = (*weight.shape, x.shape[0])
++        run = resolve_tgemm(x.shape[0], weight, torch.bfloat16) or (
++            lambda t: _tgemm.mm(t, weight, None, otype=torch.bfloat16)  # noqa: E731
++        )
++
++        def fn(t, run=run, shape=shape):
++            _log_dense_tuned("gemm", shape)
++            return run(t)
++
++    elif _dense_aiter_applies(x, linear, max_m):
++        fn = resolve_tgemm(x.shape[0], weight, torch.bfloat16) or (
++            lambda t: _tgemm.mm(t, weight, None, otype=torch.bfloat16)  # noqa: E731
++        )
++    else:
++        fn = linear
++    cache[key] = fn
++    log_active("Muse dense linear dispatch replay (resolved per rows)", x.shape[0])
++    return fn
++
++
++def _dense_tuned_applies(x: torch.Tensor, linear: nn.Linear) -> bool:
++    return bool(
++        _DENSE_TUNED
++        and linear.bias is None
++        and x.dim() == 2
++        and x.dtype == torch.bfloat16
++        and linear.weight.dtype == torch.bfloat16
++        and x.is_contiguous()
++        and linear.weight.is_contiguous()
++        and (*linear.weight.shape, x.shape[0]) in _aiter_tuned_moe_projections()
++        and _get_tgemm()
++    )
++
++
++def _dense_aiter_applies(x: torch.Tensor, linear: nn.Linear, max_m: int) -> bool:
++    return bool(
++        _USE_AITER_DENSE
++        and linear.bias is None
++        and x.dtype == torch.bfloat16
++        and linear.weight.dtype == torch.bfloat16
++        and 0 < x.shape[0] <= max_m
++        and _get_tgemm()
++    )
++
++
++def _dense_linear_dispatch(x: torch.Tensor, linear: nn.Linear, max_m: int) -> torch.Tensor:
++    if linear.bias is None and width_gemm_applies(x, linear.weight):
++        return width_gemm(x, linear.weight)
+     if (
+         _DENSE_TUNED
+         and linear.bias is None
+@@ -1001,6 +1077,14 @@ class MuseSpark1xMoE(nn.Module):
+                 router_logits = router_gemm_tuned(hidden_states, self.router.weight)
+                 if router_logits is not None:
+                     _log_dense_tuned("router", hidden_states.shape[0])
++            if (
++                router_logits is None
++                and _ROUTER_BF16X3
++                and self.router_in_fp32
++                and router_gemm_bf16x3_supported(hidden_states, self.router.weight)
++            ):
++                router_logits = router_gemm_bf16x3(hidden_states, self.router.weight)
++                _note_router_bf16x3(hidden_states.shape[0])
+             if router_logits is None:
+                 router_input = (
+                     hidden_states.float() if self.router_in_fp32 else hidden_states
+@@ -1468,12 +1552,11 @@ class MuseSparkTextForCausalLM(nn.Module):
+     ):
+         super().__init__()
+         # Unquantized linear shapes tuned on MI355X at TP8, registered before any
+-        # weights load: tiled small-M GEMMs for the attention O projection and the
+-        # DFlash draft's MLP (the draft loads after the target, in this process),
+-        # and the draft MLP's M = 24 GEMMs on the aiter Triton a16w16 kernel.
++        # weights load (the draft loads after the target, in this process): the
++        # DFlash draft MLP's small-M GEMMs on the aiter Triton a16w16 kernel. The
++        # attention O projection (K = 1024) takes that kernel by default.
+         register_gfx950_unquantized_gemm_shapes(
+-            tiled_weights=tuple(TILED_GEMM_LAYOUT),
+-            triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS,
++            triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS
+         )
+         if getattr(config, "inference_moe_w13_interleaved", False):
+             raise ValueError("Interleaved expert checkpoints are not supported")
+diff --git a/test/registered/kernels/benchmark/muse_spark/bench_muse_draft_mlp_gemm.py b/test/registered/kernels/benchmark/muse_spark/bench_muse_draft_mlp_gemm.py
+new file mode 100644
+index 00000000..023f2a39
+--- /dev/null
++++ b/test/registered/kernels/benchmark/muse_spark/bench_muse_draft_mlp_gemm.py
+@@ -0,0 +1,77 @@
++"""Benchmark the DFlash draft MLP GEMMs (Muse Spark TP8 shards) on aiter's Triton a16w16 kernel against aiter
++tgemm (the default unquantized path for these wide-K shapes), at the captured widths up to 64 rows.
++
++Cold weights (a rotating set larger than the GPU's last-level cache), graph replay, alternating rounds.
++
++    python -m sglang.kernels.jit.benchmark.bench_muse_draft_mlp_gemm
++"""
++
++import argparse
++
++import torch
++
++_SHAPES = ((7168, 8192), (8192, 3584))
++_WIDTHS = (8, 16, 24, 32, 40, 48, 56, 64)
++
++
++def _time_us(fn, rotations, reps=5):
++    stream = torch.cuda.Stream()
++    with torch.cuda.stream(stream):
++        for i in range(rotations):
++            fn(i)
++    torch.cuda.synchronize()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph, stream=stream):
++        for i in range(rotations):
++            fn(i)
++    graph.replay()
++    torch.cuda.synchronize()
++    start, end = torch.cuda.Event(True), torch.cuda.Event(True)
++    start.record()
++    for _ in range(reps):
++        graph.replay()
++    end.record()
++    torch.cuda.synchronize()
++    return start.elapsed_time(end) * 1e3 / (reps * rotations)
++
++
++def _arms(x, weights):
++    from aiter.ops.triton.gemm_a16w16 import gemm_a16w16
++    from aiter.tuned_gemm import tgemm
++
++    def default(i):
++        return tgemm.mm(x, weights[i], None, otype=torch.bfloat16)
++
++    def triton(i):
++        return gemm_a16w16(x, weights[i], None, dtype=torch.bfloat16)
++
++    return default, triton
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--rounds", type=int, default=3)
++    args = parser.parse_args()
++    for n, k in _SHAPES:
++        rotations = max(4, -(-640 * 2**20 // (n * k * 2)))
++        weights = [
++            torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
++            for _ in range(rotations)
++        ]
++        for m in _WIDTHS:
++            x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
++            default, triton = _arms(x, weights)
++            rounds = [
++                (_time_us(default, rotations), _time_us(triton, rotations))
++                for _ in range(args.rounds)
++            ]
++            t_default = min(r[0] for r in rounds)
++            t_triton = min(r[1] for r in rounds)
++            print(
++                f"N={n} K={k} M={m}: tgemm {t_default:.1f} us, "
++                f"triton a16w16 {t_triton:.1f} us ({t_default / t_triton:.2f}x)"
++            )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/test/registered/kernels/benchmark/muse_spark/bench_router_gemm_bf16x3.py b/test/registered/kernels/benchmark/muse_spark/bench_router_gemm_bf16x3.py
+new file mode 100644
+index 00000000..13ecdf1c
+--- /dev/null
++++ b/test/registered/kernels/benchmark/muse_spark/bench_router_gemm_bf16x3.py
+@@ -0,0 +1,65 @@
++"""Microbenchmark: bf16x3 prefill router GEMM vs the eager fp32 path.
++
++Times ``hidden.float() @ W`` (hipBLASLt; XF32 when float32_matmul_precision is
++"high", as serving sets it) against ``router_gemm_bf16x3`` at the SP-shard
++prefill widths, with a cold-cache flush between trials, and reports the max
++relative error of both paths against an fp64 reference.
++
++Usage: python3 benchmark/bench_router_gemm_bf16x3.py [--m 1024 1712 2048]
++"""
++
++import argparse
++import time
++
++import torch
++
++from sglang.kernels.ops.gemm.router_gemm_bf16x3 import (
++    router_gemm_bf16x3,
++    router_gemm_bf16x3_supported,
++)
++
++K, N = 8192, 256
++
++
++def median_ms(fn, flush, iters=11):
++    times = []
++    for _ in range(iters):
++        flush.random_(0, 2)
++        torch.cuda.synchronize()
++        start = time.perf_counter()
++        fn()
++        torch.cuda.synchronize()
++        times.append((time.perf_counter() - start) * 1e3)
++    times.sort()
++    return times[len(times) // 2]
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--m", type=int, nargs="*", default=[1024, 1712, 2048])
++    args = parser.parse_args()
++    torch.cuda.set_device(0)
++    torch.set_float32_matmul_precision("high")  # as model_runner serves
++    gen = torch.Generator(device="cuda").manual_seed(11)
++    flush = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
++    w = torch.randn(K, N, generator=gen, device="cuda", dtype=torch.float32) * 0.02
++    for m in args.m:
++        x = torch.randn(m, K, generator=gen, device="cuda", dtype=torch.bfloat16)
++        assert router_gemm_bf16x3_supported(x, w), f"M={m} unsupported"
++        ref64 = x.double() @ w.double()
++        scale = ref64.abs().clamp_min(1e-6)
++        eager = x.float() @ w
++        out = router_gemm_bf16x3(x, w)
++        err_eager = ((eager.double() - ref64).abs() / scale).max().item()
++        err_out = ((out.double() - ref64).abs() / scale).max().item()
++        t_eager = median_ms(lambda: x.float() @ w, flush)
++        t_out = median_ms(lambda: router_gemm_bf16x3(x, w), flush)
++        print(
++            f"M={m}: eager {t_eager:.3f} ms, bf16x3 {t_out:.3f} ms "
++            f"(x{t_eager / t_out:.2f}); max rel err vs fp64: "
++            f"eager {err_eager:.3e}, bf16x3 {err_out:.3e}"
++        )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/test/registered/kernels/benchmark/muse_spark/bench_verify_width_gemm.py b/test/registered/kernels/benchmark/muse_spark/bench_verify_width_gemm.py
+new file mode 100644
+index 00000000..1451e394
+--- /dev/null
++++ b/test/registered/kernels/benchmark/muse_spark/bench_verify_width_gemm.py
+@@ -0,0 +1,97 @@
++"""Benchmark verify_width_gemm picks against the default path, entry by entry (exact
++widths, and every row-count bucket at its middle).
++
++Cold weights (a rotating set larger than the GPU's last-level cache), graph replay,
++alternating rounds. The default path is F.linear for bf16 output and
++torch.mm(out_dtype=float32) for fp32 output; call sites that default to aiter tgemm
++can pass --tgemm to compare against it instead.
++
++    python -m sglang.kernels.jit.benchmark.bench_verify_width_gemm [--tgemm]
++"""
++
++import argparse
++
++import torch
++import torch.nn.functional as F
++
++from sglang.kernels.ops.gemm import verify_width_gemm as vw
++
++
++def _time_us(fn, rotations, reps=5):
++    stream = torch.cuda.Stream()
++    with torch.cuda.stream(stream):
++        for i in range(rotations):
++            fn(i)
++    torch.cuda.synchronize()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph, stream=stream):
++        for i in range(rotations):
++            fn(i)
++    graph.replay()
++    torch.cuda.synchronize()
++    start, end = torch.cuda.Event(True), torch.cuda.Event(True)
++    start.record()
++    for _ in range(reps):
++        graph.replay()
++    end.record()
++    torch.cuda.synchronize()
++    return start.elapsed_time(end) * 1e3 / (reps * rotations)
++
++
++def _arms(x, weights, out_dtype, use_tgemm):
++    """(default path, pick) as functions of the weight rotation index."""
++    if out_dtype == torch.float32:
++
++        def default(i):
++            return torch.mm(x, weights[i].t(), out_dtype=out_dtype)
++
++    elif use_tgemm:
++        from aiter.tuned_gemm import tgemm
++
++        def default(i):
++            return tgemm.mm(x, weights[i], None, otype=out_dtype)
++
++    else:
++
++        def default(i):
++            return F.linear(x, weights[i])
++
++    def pick(i):
++        return vw.width_gemm(x, weights[i], out_dtype)
++
++    return default, pick
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--tgemm", action="store_true", help="bf16 default = tgemm")
++    parser.add_argument("--rounds", type=int, default=3)
++    args = parser.parse_args()
++    exact, ranges = vw._tables()
++    widths = {key: sorted(by_m) for key, by_m in exact.items()}
++    for key, (los, his, _) in ranges.items():  # each row-count bucket at its middle
++        widths.setdefault(key, []).extend((lo + hi) // 2 for lo, hi in zip(los, his))
++    for (n, k, out), ms in sorted(widths.items()):
++        out_dtype = torch.float32 if out == "f32" else torch.bfloat16
++        rotations = max(4, -(-640 * 2**20 // (n * k * 2)))
++        weights = [
++            torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
++            for _ in range(rotations)
++        ]
++        for m in sorted(set(ms)):
++            x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
++            default, pick = _arms(x, weights, out_dtype, args.tgemm)
++            rounds = [
++                (_time_us(default, rotations), _time_us(pick, rotations))
++                for _ in range(args.rounds)
++            ]
++            t_default = min(r[0] for r in rounds)
++            t_pick = min(r[1] for r in rounds)
++            print(
++                f"N={n} K={k} out={out} M={m}: default {t_default:.1f} us, "
++                f"pick {t_pick:.1f} us ({t_default / t_pick:.2f}x)"
++            )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/test/registered/kernels/ops/muse_spark/test_gemm_dispatch_replay.py b/test/registered/kernels/ops/muse_spark/test_gemm_dispatch_replay.py
+new file mode 100644
+index 00000000..775227fe
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_gemm_dispatch_replay.py
+@@ -0,0 +1,287 @@
++"""GEMM wrapper dispatch replay (ROCm aiter): the replayed choice is bitwise the per-call dispatch.
++
++UnquantizedLinearMethod.apply's aiter branch (unquant._resolved_aiter_gemm) and the Muse _dense_linear
++(model._resolved_dense_linear) make the width-table / Triton a16w16 / tgemm choice once per (rows, dtype, contiguity,
++capture, weight) and replay it; tgemm's tuned pick is resolved to its backend call (resolve_tgemm). Claim (class E):
++every output is bitwise the per-call chain's, the same backend runs with the same arguments, eager and inside CUDA
++graphs. Checked over the served shapes: every bf16 (N, K) of the MI355X width table at its exact widths and the
++lo / mid / hi of its extend buckets, the DFlash draft MLP shapes on the Triton a16w16 kernel, the pooler / unpooler at
++aiter's tuned widths, plus untabled widths (tgemm), with normal inputs and inputs spanning 2^-30..2^30 (where any
++change of kernel, tile or split-K order would show). A control runs the per-call chain twice: where the backend
++itself is not run-to-run reproducible (an atomic split-K kernel), no two calls compare bitwise, so the case is
++listed (NONDET) and E rests on the recorded backend identity (same solMap entry, solution index, dtype, config).
++
++The per-call reference for the aiter branch is the chain the replay replaced, verbatim (unquant.py
++UnquantizedLinearMethod.apply, after the replay hook); for the Muse dense path it is model._dense_linear_dispatch. The
++width-table rows are hipBLASLt solution indices of the MI355X table; the test pins that table on any gfx950 device
++whose ROCm matches the table's build (else those cases skip and say so).
++"""
++
++import importlib.util
++import json
++import os
++
++os.environ.setdefault("SGLANG_USE_AITER", "1")
++
++import pytest  # noqa: E402
++import torch  # noqa: E402
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
++
++_GPU = torch.cuda.is_available() and torch.version.hip is not None
++pytestmark = pytest.mark.skipif(not _GPU, reason="needs a ROCm GPU")
++
++_TABLE = os.path.join(
++    importlib.util.find_spec("sglang").submodule_search_locations[0],
++    "kernels",
++    "ops",
++    "gemm",
++    "configs",
++    "verify_width_gemm,device_name=AMD_Instinct_MI355X.json",
++)
++_DRAFT = ((7168, 8192), (8192, 3584))
++_UNTABLED = (1, 3)
++
++
++def _table_cases():
++    """(N, K, M) of every bf16 width-table key: exact widths, bucket lo / mid / hi, and untabled widths."""
++    with open(_TABLE) as f:
++        raw = json.load(f)
++    cases = set()
++    for key, by_m in raw.items():
++        if key.startswith("_"):
++            continue
++        n, k, out = key.split(",")
++        if out != "bf16":
++            continue
++        cases.update((int(n), int(k), int(m)) for m in by_m)
++        cases.update((int(n), int(k), m) for m in _UNTABLED)
++    for key, buckets in raw.get("_ranges", {}).items():
++        n, k, out = key.split(",")
++        if out != "bf16":
++            continue
++        for lo, hi, *_ in buckets:
++            cases.update((int(n), int(k), m) for m in (int(lo), (int(lo) + int(hi)) // 2, int(hi)))
++    for n, k in _DRAFT:
++        cases.update((n, k, m) for m in (*_UNTABLED, 8, 16, 32, 48, 64, 65))
++    return sorted(cases)
++
++
++@pytest.fixture(scope="module")
++def env():
++    from sglang.srt.utils import is_gfx95_supported
++
++    if not is_gfx95_supported():
++        pytest.skip("gfx950 only (width table, Triton a16w16 shapes)")
++    from aiter import tuned_gemm
++
++    from sglang.kernels.ops.gemm import verify_width_gemm as vwg
++    from sglang.srt.layers.quantization import unquant
++    from sglang.srt.rocm_muse_spark import model
++
++    assert unquant._use_aiter, "SGLANG_USE_AITER must be set before sglang is imported"
++    unquant.register_gfx950_unquantized_gemm_shapes(triton_a16w16=model._DRAFT_TRITON_A16W16_GEMMS)
++
++    # pin the MI355X width table (same chip family; its ROCm guard still applies)
++    real_name = torch.cuda.get_device_name
++    vwg._tables.cache_clear()
++    torch.cuda.get_device_name = lambda *a, **k: "AMD Instinct MI355X"
++    try:
++        table_loaded = bool(vwg._tables()[0])
++    finally:
++        torch.cuda.get_device_name = real_name
++
++    # record every library backend call (name, solution index, out dtype, config) of either path
++    calls = []
++    orig = dict(tuned_gemm.solMap)
++
++    def wrap(name, fn):
++        def rec(*args, **kwargs):
++            cfg = kwargs.get("config") or {}
++            calls.append((name, args[2], args[4], tuple(sorted((str(k), str(v)) for k, v in cfg.items()))))
++            return fn(*args, **kwargs)
++
++        return rec
++
++    for name, fn in orig.items():
++        tuned_gemm.solMap[name] = wrap(name, fn)
++    try:
++        yield {"unquant": unquant, "model": model, "vwg": vwg, "calls": calls, "table_loaded": table_loaded, "nondet": []}
++    finally:
++        tuned_gemm.solMap.clear()
++        tuned_gemm.solMap.update(orig)
++        vwg._tables.cache_clear()
++
++
++def _per_call_aiter(unquant, x, w):
++    """UnquantizedLinearMethod.apply's aiter branch without the replay hook (bias None), verbatim."""
++    if unquant._is_gfx95 and unquant.width_gemm_applies(x, w):
++        return unquant.width_gemm(x, w)
++    if unquant._is_gfx95 and unquant._prefer_triton_a16w16(x, w):
++        return unquant._aiter_triton_a16w16(x, w, None, dtype=x.dtype)
++    return unquant.tgemm.mm(x, w, None, otype=x.dtype)
++
++
++def _inputs(m, k, seed):
++    g = torch.Generator().manual_seed(seed)
++    normal = torch.randn(m, k, generator=g).to(torch.bfloat16)
++    scale = torch.exp2(torch.randint(-30, 31, (m, k), generator=g).float())
++    wide = (torch.randn(m, k, generator=g) * scale).to(torch.bfloat16)  # elements spanning 2^-30..2^30
++    return {"normal": normal.cuda(), "range": wide.cuda()}
++
++
++def _graph(fn, x):
++    """Capture fn(x_static) in a CUDA graph (after a capture warm-up) and return (replay, x_static, out_static)."""
++    xs = x.clone()
++    warm = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(warm):  # Triton compiles / lazy inits outside the measured graph
++        fn(xs)
++    del warm
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g):
++        out = fn(xs)
++    return g, xs, out
++
++
++def _check(env, label, replay_fn, ref_fn, x):
++    calls = env["calls"]
++    failures = []
++    # eager: first call resolves, second replays the cached choice
++    del calls[:]
++    y1 = replay_fn(x)
++    y2 = replay_fn(x)
++    replay_calls = list(calls)
++    del calls[:]
++    yr = ref_fn(x)
++    ref_calls = list(calls)
++    deterministic = torch.equal(ref_fn(x), yr)  # control: the per-call chain against itself
++    del calls[:]
++    if replay_calls != ref_calls * 2:
++        failures.append(f"{label}: eager backend calls differ: {replay_calls[:2]} vs {ref_calls[:1]}")
++    if not deterministic:
++        # the backend itself is not run-to-run reproducible (outputs of the per-call chain differ between two
++        # identical calls), so no two calls can be compared bitwise; E rests on the recorded backend identity
++        env["nondet"].append(f"{label}: backend {ref_calls[:1]}")
++    elif not (torch.equal(y1, yr) and torch.equal(y2, yr)):
++        failures.append(f"{label}: eager output != per-call dispatch")
++    # graph replay (the capture key resolves separately)
++    del calls[:]
++    g1, x1, o1 = _graph(replay_fn, x)
++    g2, x2, o2 = _graph(ref_fn, x)
++    if calls[: len(calls) // 2] != calls[len(calls) // 2 :]:
++        failures.append(f"{label}: captured backend calls differ")
++    x1.copy_(x)
++    x2.copy_(x)
++    g1.replay()
++    g2.replay()
++    torch.cuda.synchronize()
++    if deterministic and not torch.equal(o1, o2):
++        failures.append(f"{label}: graph output != per-call dispatch")
++    return failures
++
++
++def test_aiter_linear_replay_matches_per_call_dispatch(env):
++    unquant = env["unquant"]
++    vwg = env["vwg"]
++    method = unquant.UnquantizedLinearMethod()
++    failures, layers, n_table, n_cases = [], {}, 0, 0
++    for n, k, m in _table_cases():
++        if (n, k) not in layers:
++            g = torch.Generator().manual_seed(n * 7 + k)
++            layer = torch.nn.Module()
++            layer.weight = torch.nn.Parameter(
++                (torch.randn(n, k, generator=g) * 0.02).to(torch.bfloat16).cuda(), requires_grad=False
++            )
++            layers = {(n, k): layer}  # one shape's weight resident at a time
++        layer = layers[(n, k)]
++        w = layer.weight
++        for kind, x in _inputs(m, k, 1000 + m).items():
++            n_cases += 1
++            entry = vwg._lookup(n, k, "bf16", m)
++            n_table += entry is not None
++            failures += _check(
++                env,
++                f"aiter ({n}, {k}) M={m} {kind} entry={entry}",
++                lambda t: method.apply(layer, t, None),
++                lambda t: _per_call_aiter(unquant, t, w),
++                x,
++            )
++    if not env["table_loaded"]:
++        print(f"NOTE: MI355X width table not loaded on this build; {n_cases} cases ran on the Triton / tgemm branches")
++    print(f"NOTE: {n_cases} cases, {n_table} on width-table entries; non-reproducible backends (backend identity checked,"
++          f" outputs not comparable): {len(env['nondet'])}")
++    for line in env["nondet"]:
++        print("NONDET " + line)
++    assert n_cases > 0
++    assert not failures, "\n".join(failures[:40]) + (f"\n... {len(failures)} failures" if len(failures) > 40 else "")
++
++
++def test_muse_dense_linear_replay_matches_dispatch(env):
++    model = env["model"]
++    failures = []
++    tuned = model._aiter_tuned_moe_projections()
++    for (n, k), max_m in (((4096, 8192), 128), ((8192, 4096), 64)):
++        widths = sorted({m for nn_, kk, m in tuned if (nn_, kk) == (n, k)} | {1, 3, 8, 64, 100, 240})
++        g = torch.Generator().manual_seed(n + k)
++        linear = torch.nn.Linear(k, n, bias=False, dtype=torch.bfloat16, device="cuda")
++        with torch.no_grad():
++            linear.weight.copy_((torch.randn(n, k, generator=g) * 0.02).to(torch.bfloat16))
++        for m in widths:
++            for kind, x in _inputs(m, k, 2000 + m).items():
++                failures += _check(
++                    env,
++                    f"dense ({n}, {k}) M={m} max_m={max_m} {kind} tuned={(n, k, m) in tuned}",
++                    lambda t: model._dense_linear(t, linear, max_m),
++                    lambda t: model._dense_linear_dispatch(t, linear, max_m),
++                    x,
++                )
++    for line in env["nondet"]:
++        print("NONDET " + line)
++    assert not failures, "\n".join(failures[:40])
++
++
++def test_resolve_tgemm_is_tgemm_mm(env, monkeypatch):
++    """resolved_a16w16.resolve_tgemm(m, w, dtype)(x) is tgemm.mm(x, w, None, otype=dtype): bitwise, the same backend call
++    (solMap entry, solution index, dtype, config), for every (N, K) of the served table at untabled and tabled widths;
++    and it declines (None) exactly where the direct call would differ: shape tuning on, a preshuffled weight."""
++    from aiter.tuned_gemm import tgemm
++
++    from sglang.kernels.ops.gemm.resolved_a16w16 import resolve_tgemm
++
++    calls, failures = env["calls"], []
++    shapes = sorted({(n, k) for n, k, _ in _table_cases()})
++    for n, k in shapes:
++        g = torch.Generator().manual_seed(n * 3 + k)
++        w = (torch.randn(n, k, generator=g) * 0.02).to(torch.bfloat16).cuda()
++        for m in (1, 3, 8, 64, 256):
++            fn = resolve_tgemm(m, w, torch.bfloat16)
++            if fn is None:
++                failures.append(f"({n}, {k}) M={m}: declined without a reason")
++                continue
++            for kind, x in _inputs(m, k, 3000 + m).items():
++                del calls[:]
++                y = fn(x)
++                got_calls = list(calls)
++                del calls[:]
++                ref = tgemm.mm(x, w, None, otype=torch.bfloat16)
++                ref_calls = list(calls)
++                again = tgemm.mm(x, w, None, otype=torch.bfloat16)
++                if got_calls != ref_calls:
++                    failures.append(f"({n}, {k}) M={m} {kind}: backend {got_calls[:1]} vs tgemm {ref_calls[:1]}")
++                elif torch.equal(ref, again) and not torch.equal(y, ref):
++                    failures.append(f"({n}, {k}) M={m} {kind}: output != tgemm.mm")
++        del w
++    w = torch.zeros(1280, 8192, dtype=torch.bfloat16, device="cuda")
++    w.is_shuffled = True
++    assert resolve_tgemm(8, w, torch.bfloat16) is None, "a preshuffled weight must keep tgemm.mm"
++    monkeypatch.setenv("AITER_TUNE_GEMM", "1")
++    assert resolve_tgemm(8, torch.zeros(1280, 8192, dtype=torch.bfloat16, device="cuda"), torch.bfloat16) is None
++    assert not failures, "\n".join(failures[:40])
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-q", "-s"]))
+diff --git a/test/registered/kernels/ops/muse_spark/test_muse_draft_mlp_dispatch.py b/test/registered/kernels/ops/muse_spark/test_muse_draft_mlp_dispatch.py
+new file mode 100644
+index 00000000..33695553
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_muse_draft_mlp_dispatch.py
+@@ -0,0 +1,64 @@
++"""ROCm Muse Spark: the DFlash draft MLP's small-M GEMMs dispatch to aiter's Triton a16w16 kernel.
++
++The registered (M, N, K) shapes must take that kernel in UnquantizedLinearMethod.apply, wider rows must keep the
++default path, and the kernel must compute the same GEMM as the default path up to the FP32 summation order: its max
++error against an fp64 reference may not exceed three times F.linear's own error.
++"""
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
++
++_GPU = torch.cuda.is_available() and torch.version.hip is not None
++pytestmark = pytest.mark.skipif(not _GPU, reason="needs a ROCm GPU")
++_SHAPES = ((7168, 8192), (8192, 3584))
++_WIDTHS = (8, 16, 24, 32, 40, 48, 56, 64)
++
++
++@pytest.fixture(scope="module")
++def registered():
++    from sglang.srt.layers.quantization import unquant
++    from sglang.srt.rocm_muse_spark.model import (
++        _DRAFT_TRITON_A16W16_GEMMS,
++        _DRAFT_TRITON_A16W16_MAX_M,
++    )
++
++    unquant.register_gfx950_unquantized_gemm_shapes(
++        triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS
++    )
++    return unquant, _DRAFT_TRITON_A16W16_MAX_M
++
++
++@pytest.mark.parametrize("n,k", _SHAPES)
++def test_dispatch_range(registered, n, k):
++    unquant, max_m = registered
++    w = torch.empty(n, k, device="cuda", dtype=torch.bfloat16)
++    for m in (*_WIDTHS, max_m + 1, 80, 240):
++        x = torch.empty(m, k, device="cuda", dtype=torch.bfloat16)
++        assert unquant._prefer_triton_a16w16(x, w) == (m <= max_m), m
++
++
++@pytest.mark.parametrize("n,k", _SHAPES)
++@pytest.mark.parametrize("m", _WIDTHS)
++def test_triton_matches_linear(registered, n, k, m):
++    from aiter.ops.triton.gemm_a16w16 import gemm_a16w16
++
++    torch.manual_seed(0)
++    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
++    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
++    y = gemm_a16w16(x, w, None, dtype=torch.bfloat16)
++    assert y.dtype == torch.bfloat16 and y.shape == (m, n)
++    ref = x.double() @ w.double().t()
++    seed_err = (F.linear(x, w).double() - ref).abs().max().item()
++    err = (y.double() - ref).abs().max().item()
++    assert err <= 3 * seed_err + 1e-6, (err, seed_err)
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/kernels/ops/muse_spark/test_router_gemm_bf16x3.py b/test/registered/kernels/ops/muse_spark/test_router_gemm_bf16x3.py
+new file mode 100644
+index 00000000..a3eb48f6
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_router_gemm_bf16x3.py
+@@ -0,0 +1,91 @@
++"""Tests for the prefill-width bf16x3 router GEMM (W = hi + mid + lo).
++
++The kernel replaces ``hidden.float() @ W`` (hipBLASLt, XF32 under
++``torch.set_float32_matmul_precision("high")``) at the SP-shard prefill widths.
++Correctness bar: logits at least as close to the fp64 reference as the eager
++fp32 path's own error, and identical top-8 expert ids away from fp64 near-ties.
++
++One GPU: python3 -m pytest -q test/registered/kernels/ops/muse_spark/test_router_gemm_bf16x3.py
++"""
++
++import sys
++import pytest
++import torch
++
++from sglang.kernels.ops.gemm.router_gemm_bf16x3 import (
++    ROUTER_BF16X3_MIN_M,
++    router_gemm_bf16x3,
++    router_gemm_bf16x3_supported,
++)
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++K, N = 8192, 256
++
++
++def _inputs(m, seed=11):
++    gen = torch.Generator(device="cuda").manual_seed(seed)
++    x = torch.randn(m, K, generator=gen, device="cuda", dtype=torch.bfloat16)
++    w = torch.randn(K, N, generator=gen, device="cuda", dtype=torch.float32) * 0.02
++    return x, w
++
++
++def test_weight_split_reconstructs_bitwise():
++    _, w = _inputs(1)
++    hi = w.bfloat16()
++    r = w - hi.float()
++    mid = r.bfloat16()
++    lo = (r - mid.float()).bfloat16()
++    torch.testing.assert_close(
++        hi.float() + mid.float() + lo.float(), w, rtol=0, atol=0
++    )
++
++
++def _rownorm_err(y, ref64):
++    """Worst row of ||y - ref|| / ||ref||. An element-wise relative error is not used: its max is set by logits
++    whose |ref| is ~1e-6 of their row's max, where any fp32 summation order scores 0.05-0.5 at random."""
++    return ((y.double() - ref64).norm(dim=1) / ref64.norm(dim=1)).max().item()
++
++
++@pytest.mark.parametrize("m", [1024, 1712, 2048])
++@pytest.mark.parametrize("seed", [11, 12, 13])
++def test_matches_fp64_within_eager_error(m, seed):
++    prev = torch.get_float32_matmul_precision()
++    torch.set_float32_matmul_precision("highest")  # strict fp32 reference; the served eager path is XF32 (looser)
++    try:
++        x, w = _inputs(m, seed=seed)
++        assert router_gemm_bf16x3_supported(x, w)
++        ref64 = x.double() @ w.double()
++        eager = x.float() @ w
++        out = router_gemm_bf16x3(x, w)
++    finally:
++        torch.set_float32_matmul_precision(prev)
++    assert _rownorm_err(out, ref64) <= _rownorm_err(eager, ref64) * 1.05 + 1e-9
++
++
++@pytest.mark.parametrize("m", [1024, 2048])
++def test_top8_ids_match_except_near_ties(m):
++    x, w = _inputs(m, seed=23)
++    ref64 = x.double() @ w.double()
++    out = router_gemm_bf16x3(x, w)
++    ids_ref = torch.topk(ref64, 8, dim=1).indices.sort(1).values
++    ids_out = torch.topk(out.double(), 8, dim=1).indices.sort(1).values
++    mismatch = (ids_out != ids_ref).any(1)
++    if mismatch.any():
++        top9 = torch.topk(ref64[mismatch], 9, dim=1).values
++        gap = (top9[:, 7] - top9[:, 8]) / top9[:, 7].abs().clamp_min(1e-6)
++        assert (gap < 1e-5).all(), "top-8 mismatch outside fp64 near-ties"
++
++
++def test_dispatch_gate():
++    x, w = _inputs(ROUTER_BF16X3_MIN_M)
++    assert router_gemm_bf16x3_supported(x, w)
++    assert not router_gemm_bf16x3_supported(x[: ROUTER_BF16X3_MIN_M - 1], w)
++    assert not router_gemm_bf16x3_supported(x, w.t())
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/kernels/ops/muse_spark/test_verify_width_gemm.py b/test/registered/kernels/ops/muse_spark/test_verify_width_gemm.py
+new file mode 100644
+index 00000000..cd163062
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_verify_width_gemm.py
+@@ -0,0 +1,207 @@
++"""verify_width_gemm picks vs the default path (rounding-order tolerance).
++
++Every table entry must produce the same GEMM as the call site's default path up to the
++fp32 summation order: its max error against an fp64 reference may not exceed three
++times the default path's own error (plus a small floor), and its mean error may not
++exceed the default path's by more than 15% (an extra BF16 rounding of partial sums,
++e.g. split-K partials stored in BF16, roughly doubles the mean error).
++"""
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++from sglang.kernels.ops.gemm import verify_width_gemm as vw
++from sglang.kernels.ops.gemm import width_triton_gemm as wt
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++_ENTRIES = [
++    (n, k, out, m) for (n, k, out), by_m in sorted(vw._table().items()) for m in by_m
++]
++# Every row-count bucket at its two ends and its middle.
++_ENTRIES += [
++    (n, k, out, m)
++    for (n, k, out), (los, his, _) in sorted(vw._tables()[1].items())
++    for lo, hi in zip(los, his, strict=True)
++    for m in sorted({lo, (lo + hi) // 2, hi})
++]
++
++
++def _reference(x, w, out_dtype):
++    ref = x.double() @ w.double().t()
++    if out_dtype == torch.float32:
++        seed = torch.mm(x, w.t(), out_dtype=torch.float32)
++    else:
++        seed = F.linear(x, w)
++    return ref, seed
++
++
++@pytest.mark.skipif(not _ENTRIES, reason="no width table for this GPU / ROCm build")
++@pytest.mark.parametrize("n,k,out,m", _ENTRIES)
++def test_width_gemm_matches_default_path(n, k, out, m):
++    torch.manual_seed(0)
++    out_dtype = torch.float32 if out == "f32" else torch.bfloat16
++    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
++    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
++    if (
++        vw._lookup(n, k, out, m)[0] == "triton"
++    ):  # graph-captured calls only; eager calls keep the default
++        assert not vw.width_gemm_applies(x, w, out_dtype)
++    else:
++        assert vw.width_gemm_applies(x, w, out_dtype)
++    y = vw.width_gemm(x, w, out_dtype)
++    assert y.dtype == out_dtype and y.shape == (m, n)
++    ref, seed = _reference(x, w, out_dtype)
++    seed_err = (seed.double() - ref).abs().max().item()
++    err = (y.double() - ref).abs().max().item()
++    assert err <= 3 * seed_err + 1e-6, (err, seed_err)
++    seed_mean = (seed.double() - ref).abs().mean().item()
++    mean = (y.double() - ref).abs().mean().item()
++    assert mean <= 1.15 * seed_mean + 1e-7, (mean, seed_mean)
++
++
++def test_other_shapes_keep_the_default_path():
++    x = torch.randn(237, 8192, device="cuda", dtype=torch.bfloat16)
++    w = torch.randn(2304, 8192, device="cuda", dtype=torch.bfloat16)
++    assert not vw.width_gemm_applies(x[:, :8190].contiguous(), w[:, :8190].contiguous())
++    assert not vw.width_gemm_applies(x.float(), w.float())
++    assert not vw.width_gemm_applies(x[:, ::2], w[:, ::2])
++    assert not vw.width_gemm_applies(x, w.unsqueeze(0))
++
++
++def test_row_count_outside_every_bucket_keeps_the_default_path():
++    for (n, k, out), (los, his, _) in vw._tables()[1].items():
++        below, above = los[0] - 1, his[-1] + 1
++        exact = vw._table().get((n, k, out), {})
++        w = torch.empty(n, k, device="cuda", dtype=torch.bfloat16)
++        od = torch.float32 if out == "f32" else torch.bfloat16
++        for m in (below, above):
++            if m > 0 and m not in exact:
++                x = torch.empty(m, k, device="cuda", dtype=torch.bfloat16)
++                assert not vw.width_gemm_applies(x, w, od), (n, k, out, m)
++
++
++# ---- Triton tiles (libtype "triton"): fp32 accumulation, one rounding; split-K partials summed in a fixed order.
++_O_SMALL, _O_LARGE = "BM64.BN64.BK128.SK1.W8.S3", "BM128.BN64.BK128.SK1.W8.S3"
++_KP = "BM128.BN64.BK128.SK8.W4.S3"
++_TRITON_CASES = (
++    # attention o_proj at verify widths <= 128, then 129..256
++    [(8192, 1024, _O_SMALL, m) for m in (1, 7, 80, 104, 128)]
++    + [(8192, 1024, _O_LARGE, m) for m in (129, 136, 200, 256)]
++    # draft conv kernel projection, split-K 8
++    + [(2048, 8192, _KP, m) for m in (80, 128, 131)]
++)
++
++
++def _inputs(n, k, m, seed):
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=g)
++    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16, generator=g) * 0.02
++    return x, w
++
++
++@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
++@pytest.mark.parametrize("n,k,spec,m", _TRITON_CASES)
++def test_triton_tile_matches_default_path(n, k, spec, m, out_dtype):
++    """Max error within 3x the default path's; mean within 1.05x for BF16 output (the one BF16 rounding dominates,
++    so only the fp32 summation order may differ). An fp32 output has no rounding point to anchor it, so its mean
++    error (pure summation-order noise) is held to 1.5x."""
++    x, w = _inputs(n, k, m, m)
++    y = wt.triton_width_gemm(x, w, spec, out_dtype)
++    assert y.dtype == out_dtype and y.shape == (m, n)
++    ref, seed = _reference(x, w, out_dtype)
++    seed_err = (seed.double() - ref).abs()
++    err = (y.double() - ref).abs()
++    assert err.max().item() <= 3 * seed_err.max().item() + 1e-6
++    assert (
++        err.mean().item()
++        <= (1.05 if out_dtype == torch.bfloat16 else 1.5) * seed_err.mean().item()
++        + 1e-7
++    )
++
++
++@pytest.mark.parametrize("case", [3, 6, 10])
++def test_triton_tile_is_deterministic_and_replays_as_eager(case):
++    n, k, spec, m = _TRITON_CASES[case]
++    x, w = _inputs(n, k, m, 0)
++    eager = wt.triton_width_gemm(x, w, spec)
++    assert torch.equal(eager, wt.triton_width_gemm(x, w, spec))
++    xs = x.clone()
++    wt.triton_width_gemm(xs, w, spec)  # compile outside the capture
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        out = wt.triton_width_gemm(xs, w, spec)
++    for seed in (1, 2):
++        xs.copy_(_inputs(n, k, m, seed)[0])
++        graph.replay()
++        assert torch.equal(out, wt.triton_width_gemm(xs, w, spec))
++
++
++def test_triton_tile_handles_zero_rows():
++    w = torch.randn(8192, 1024, device="cuda", dtype=torch.bfloat16)
++    y = wt.triton_width_gemm(
++        torch.empty(0, 1024, device="cuda", dtype=torch.bfloat16), w, _O_SMALL
++    )
++    assert y.shape == (0, 8192)
++
++
++def test_width_gemm_dispatches_triton_entries(monkeypatch):
++    """A "triton" row (exact or bucket) routes width_gemm to the in-tree tile; other rows keep the default."""
++    exact = {(8192, 1024, "bf16"): {104: ("triton", 0, _O_SMALL)}}
++    ranges = {(8192, 1024, "bf16"): ([129], [256], [("triton", 0, _O_LARGE)])}
++    monkeypatch.setattr(vw, "_tables", lambda: (exact, ranges))
++    w = torch.randn(8192, 1024, device="cuda", dtype=torch.bfloat16) * 0.02
++    for m, spec in ((104, _O_SMALL), (200, _O_LARGE)):
++        x = torch.randn(m, 1024, device="cuda", dtype=torch.bfloat16)
++        # eager (prefill / extend): the call site's default path
++        assert not vw.width_gemm_applies(x, w)
++        # graph capture (decode / verify): the tile
++        ref = wt.triton_width_gemm(x, w, spec)  # compile outside the capture
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            applies = vw.width_gemm_applies(x, w)
++            out = vw.width_gemm(x, w)
++            wide = torch.empty(m, 2048, device="cuda", dtype=torch.bfloat16)
++            # a non-contiguous activation keeps the default path
++            noncontig = vw.width_gemm_applies(wide[:, :1024], w)
++        graph.replay()
++        assert applies and not noncontig
++        assert torch.equal(out, ref)
++    for m in (103, 128, 257):  # no row: the call site's default path
++        x = torch.empty(m, 1024, device="cuda", dtype=torch.bfloat16)
++        assert not vw.width_gemm_applies(x, w)
++    # a tile that does not divide the shape is never applied
++    bad = {(8192, 1000, "bf16"): {104: ("triton", 0, _O_SMALL)}}
++    monkeypatch.setattr(vw, "_tables", lambda: (bad, {}))
++    x = torch.empty(104, 1000, device="cuda", dtype=torch.bfloat16)
++    assert not vw.width_gemm_applies(
++        x, torch.empty(8192, 1000, device="cuda", dtype=torch.bfloat16)
++    )
++
++
++def test_triton_tile_spec_is_validated():
++    assert wt.parse_tile(_KP) == (128, 64, 128, 8, 4, 3)
++    for spec in (
++        "BM64.BN64.BK128.W8",
++        "BM96.BN64.BK128.SK1.W8.S3",
++        "BM64.BN64.BK8.SK1.W8.S3",
++        "BM64.BN64.BK128.SK1.W3.S3",
++        "BM64.BN64.BK128.SK0.W8.S3",
++        "BM64.BM64.BK128.SK1.W8.S3",
++    ):
++        with pytest.raises(ValueError):
++            wt.parse_tile(spec)
++        assert not wt.tile_applies(spec, 8192, 1024)
++    # a malformed row in the table is dropped at load (that width keeps the default path)
++    assert not vw._valid("8192,1024,bf16", ("triton", 0, "BM96.BN64.BK128.SK1.W8.S3"))
++    assert vw._valid("8192,1024,bf16", ("triton", 0, _O_SMALL))
++    assert vw._valid("8192,1024,bf16", ("hipblaslt", 438761, ""))
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))

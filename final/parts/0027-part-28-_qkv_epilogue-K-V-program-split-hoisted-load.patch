@@ -1,0 +1,293 @@
+From a891101be9cd40f3a6db43c3ed1b17c9ded3083d Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:23 +0000
+Subject: [PATCH 027/103] part 28: _qkv_epilogue K/V program split + hoisted
+ loads in both decode kernels; fused_norm_residual load hoist
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ops/attention/qk_norm_rope_cache.py       | 141 ++++++++++--------
+ .../rocm_muse_spark/fused_norm_residual.py    |  28 ++--
+ 2 files changed, 95 insertions(+), 74 deletions(-)
+
+diff --git a/sglang/kernels/ops/attention/qk_norm_rope_cache.py b/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+index 6b3ad6dc..731add49 100644
+--- a/sglang/kernels/ops/attention/qk_norm_rope_cache.py
++++ b/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+@@ -1,8 +1,8 @@
+ """Per-head QK RMSNorm + interleaved RoPE + paged FP8 KV-cache store (Muse Spark, head_dim 64, page 16).
+ 
+ * ``qk_norm_rope_cache``: from projected Q/K/V. One program per (token, Q head) normalizes, scales and rotates
+-  Q; the first Q head of each GQA group also normalizes and rotates its K and stores K/V into the FP8 cache
+-  (optionally through the full -> SWA slot mapping).
++  Q; one program per (token, KV head) normalizes and rotates K and stores K/V into the FP8 cache (optionally
++  through the full -> SWA slot mapping).
+ * ``qkv_proj_qk_norm_rope_cache``: the same epilogue fed straight from the BF16 split-K partials of the fused
+   QKV + output-gate projection (``bf16_splitk_gemm``), which also emits V and the gate.
+ 
+@@ -20,17 +20,27 @@ from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials
+ 
+ 
+ @triton.jit
+-def _norm_rope(
+-    x,
+-    COS,
+-    POS,
+-    eps,
+-    scale,
+-    D: tl.constexpr,
+-    ROPE: tl.constexpr,
+-    Q_SCALE: tl.constexpr,
+-    COS_STRIDE: tl.constexpr,
+-):
++def _rope_table(COS, pos, D: tl.constexpr, COS_STRIDE: tl.constexpr):
++    d = tl.arange(0, D)
++    # Day0 pos_enc.cu stores the FP32 cache loads in scalar_t (BF16),
++    # and its BF16 operators round both products before the final add.
++    cosine = tl.load(COS + pos * COS_STRIDE + d // 2).to(tl.bfloat16).to(tl.float32)
++    sine = tl.load(COS + pos * COS_STRIDE + D // 2 + d // 2).to(tl.bfloat16).to(tl.float32)
++    return cosine, sine
++
++
++@triton.jit
++def _rope_table_of(COS, POS, token, D: tl.constexpr, ROPE: tl.constexpr, COS_STRIDE: tl.constexpr):
++    if ROPE:
++        cosine, sine = _rope_table(COS, tl.load(POS + token), D, COS_STRIDE)
++    else:
++        cosine = tl.zeros((D,), tl.float32)
++        sine = cosine
++    return cosine, sine
++
++
++@triton.jit
++def _norm_rope(x, cosine, sine, eps, scale, D: tl.constexpr, ROPE: tl.constexpr, Q_SCALE: tl.constexpr):
+     d = tl.arange(0, D)
+     f = x.to(tl.float32)
+     inv = tl.rsqrt(tl.sum(f * f, axis=0) / D + eps)
+@@ -38,15 +48,6 @@ def _norm_rope(
+     if Q_SCALE:
+         value = (value * scale).to(tl.bfloat16).to(tl.float32)
+     if ROPE:
+-        pos = tl.load(POS + tl.program_id(0))
+-        # Day0 pos_enc.cu stores the FP32 cache loads in scalar_t (BF16),
+-        # and its BF16 operators round both products before the final add.
+-        cosine = tl.load(COS + pos * COS_STRIDE + d // 2).to(tl.bfloat16).to(tl.float32)
+-        sine = (
+-            tl.load(COS + pos * COS_STRIDE + D // 2 + d // 2)
+-            .to(tl.bfloat16)
+-            .to(tl.float32)
+-        )
+         other = tl.reshape(tl.flip(tl.reshape(value, (D // 2, 2)), 1), (D,))
+         rotated = tl.where(d % 2 == 0, -other, other)
+         first = (value * cosine).to(tl.bfloat16).to(tl.float32)
+@@ -55,6 +56,16 @@ def _norm_rope(
+     return value.to(tl.bfloat16)
+ 
+ 
++@triton.jit
++def _cache_slot(LOC, MAP, token, HAS_MAP: tl.constexpr):
++    slot = tl.load(LOC + token).to(tl.int64)
++    if HAS_MAP:
++        slot = tl.where(slot >= 0, tl.load(MAP + tl.maximum(slot, 0)).to(tl.int64), slot)
++    return slot
++
++
++# Programs [0, HQ) of a token own one Q head; programs [HQ, HQ + HK) own one K/V head and its cache store. Each
++# program issues all of its global loads before any math: these kernels are latency-bound at decode / verify widths.
+ @fast_launch
+ @triton.jit
+ def _muse_qk_rope_cache(
+@@ -86,29 +97,32 @@ def _muse_qk_rope_cache(
+ ):
+     token, head = tl.program_id(0), tl.program_id(1)
+     d = tl.arange(0, D)
+-    q = tl.load(Q + token * QS + head * D + d)
+-    q = _norm_rope(q, COS, POS, EPS, SCALE, D, ROPE, True, COS_STRIDE)
+-    tl.store(QO + token * HQ * D + head * D + d, q)
+-    if head % (HQ // HK) == 0:
+-        kh = head // (HQ // HK)
++    if head < HQ:
++        q = tl.load(Q + token * QS + head * D + d)
++        cosine, sine = _rope_table_of(COS, POS, token, D, ROPE, COS_STRIDE)
++        q = _norm_rope(q, cosine, sine, EPS, SCALE, D, ROPE, True)
++        tl.store(QO + token * HQ * D + head * D + d, q)
++    else:
++        kh = head - HQ
+         k = tl.load(K + token * KSTR + kh * D + d)
+-        k = _norm_rope(k, COS, POS, EPS, 1.0, D, ROPE, False, COS_STRIDE)
++        v = tl.load(V + token * VSTR + kh * D + d)
++        if HAS_SCALE:
++            k_scale = tl.load(KS)
++            v_scale = tl.load(VS)
++        slot = _cache_slot(LOC, MAP, token, HAS_MAP)
++        cosine, sine = _rope_table_of(COS, POS, token, D, ROPE, COS_STRIDE)
++        k = _norm_rope(k, cosine, sine, EPS, 1.0, D, ROPE, False)
+         tl.store(KO + token * HK * D + kh * D + d, k)
+-        slot = tl.load(LOC + token).to(tl.int64)
+         if slot >= 0:
+-            if HAS_MAP:
+-                slot = tl.load(MAP + slot).to(tl.int64)
+-            if slot >= 0:
+-                v = tl.load(V + token * VSTR + kh * D + d)
+-                if HAS_SCALE:
+-                    k_value = k.to(tl.float32) / tl.load(KS)
+-                    v_value = v.to(tl.float32) / tl.load(VS)
+-                else:
+-                    k_value = k.to(tl.float32)
+-                    v_value = v.to(tl.float32)
+-                offset = slot * HK * D + kh * D + d
+-                tl.store(KC + offset, k_value)
+-                tl.store(VC + offset, v_value)
++            if HAS_SCALE:
++                k_value = k.to(tl.float32) / k_scale
++                v_value = v.to(tl.float32) / v_scale
++            else:
++                k_value = k.to(tl.float32)
++                v_value = v.to(tl.float32)
++            offset = slot * HK * D + kh * D + d
++            tl.store(KC + offset, k_value)
++            tl.store(VC + offset, v_value)
+ 
+ 
+ @triton.jit
+@@ -117,7 +131,11 @@ def _project_slice(
+ ):
+     split = tl.arange(0, SK)
+     col = FIRST + tl.arange(0, D)
+-    partial = tl.load(P + split[:, None] * M * N + TOKEN * N + col[None, :])
++    return tl.load(P + split[:, None] * M * N + TOKEN * N + col[None, :])
++
++
++@triton.jit
++def _sum_slice(partial):
+     return tl.sum(partial, axis=0).to(tl.bfloat16)
+ 
+ 
+@@ -151,26 +169,29 @@ def _qkv_epilogue(
+ ):
+     token, head = tl.program_id(0), tl.program_id(1)
+     d = tl.arange(0, D)
+-    gate = _project_slice(P, token, (HQ + 2 * HK) * D + head * D, M, N, SK, D)
+-    tl.store(GO + token * HQ * D + head * D + d, gate)
+-    q = _project_slice(P, token, head * D, M, N, SK, D)
+-    q = _norm_rope(q, COS, POS, EPS, SCALE, D, ROPE, True, COS_STRIDE)
+-    tl.store(QO + token * HQ * D + head * D + d, q)
+-    if head % (HQ // HK) == 0:
+-        kh = head // (HQ // HK)
++    if head < HQ:
++        gate = _project_slice(P, token, (HQ + 2 * HK) * D + head * D, M, N, SK, D)
++        q = _project_slice(P, token, head * D, M, N, SK, D)
++        cosine, sine = _rope_table_of(COS, POS, token, D, ROPE, COS_STRIDE)
++        tl.store(GO + token * HQ * D + head * D + d, _sum_slice(gate))
++        q = _norm_rope(_sum_slice(q), cosine, sine, EPS, SCALE, D, ROPE, True)
++        tl.store(QO + token * HQ * D + head * D + d, q)
++    else:
++        kh = head - HQ
+         k = _project_slice(P, token, HQ * D + kh * D, M, N, SK, D)
+         v = _project_slice(P, token, (HQ + HK) * D + kh * D, M, N, SK, D)
+-        k = _norm_rope(k, COS, POS, EPS, 1.0, D, ROPE, False, COS_STRIDE)
++        k_scale = tl.load(KS)
++        v_scale = tl.load(VS)
++        slot = _cache_slot(LOC, MAP, token, HAS_MAP)
++        cosine, sine = _rope_table_of(COS, POS, token, D, ROPE, COS_STRIDE)
++        k = _norm_rope(_sum_slice(k), cosine, sine, EPS, 1.0, D, ROPE, False)
++        v = _sum_slice(v)
+         tl.store(KO + token * HK * D + kh * D + d, k)
+         tl.store(VO + token * HK * D + kh * D + d, v)
+-        slot = tl.load(LOC + token).to(tl.int64)
+         if slot >= 0:
+-            if HAS_MAP:
+-                slot = tl.load(MAP + slot).to(tl.int64)
+-            if slot >= 0:
+-                offset = slot * HK * D + kh * D + d
+-                tl.store(KC + offset, k.to(tl.float32) / tl.load(KS))
+-                tl.store(VC + offset, v.to(tl.float32) / tl.load(VS))
++            offset = slot * HK * D + kh * D + d
++            tl.store(KC + offset, k.to(tl.float32) / k_scale)
++            tl.store(VC + offset, v.to(tl.float32) / v_scale)
+ 
+ 
+ @fast_launch
+@@ -309,7 +330,7 @@ def qk_norm_rope_cache(
+     qo = torch.empty_like(q, memory_format=torch.contiguous_format)
+     ko = torch.empty_like(k, memory_format=torch.contiguous_format)
+     if m:
+-        _muse_qk_rope_cache[(m, hq)](
++        _muse_qk_rope_cache[(m, hq + hk)](
+             q,
+             k,
+             v,
+@@ -371,7 +392,7 @@ def qkv_proj_qk_norm_rope_cache(
+     ko = torch.empty((m, 128), device=x.device, dtype=torch.bfloat16)
+     vo = torch.empty_like(ko)
+     go = torch.empty_like(qo)
+-    _qkv_epilogue[(m, 16)](
++    _qkv_epilogue[(m, 16 + 2)](
+         partials,
+         positions,
+         cos_sin,
+diff --git a/sglang/srt/rocm_muse_spark/fused_norm_residual.py b/sglang/srt/rocm_muse_spark/fused_norm_residual.py
+index 4167eac6..b5452f18 100644
+--- a/sglang/srt/rocm_muse_spark/fused_norm_residual.py
++++ b/sglang/srt/rocm_muse_spark/fused_norm_residual.py
+@@ -78,14 +78,25 @@ def _fused_norm_residual_triton_kernel(
+     offs = tl.arange(0, BLOCK_H)
+     mask = offs < H
+ 
++    # Every load is issued before the first row reduction: the reductions'
++    # cross-warp barriers would otherwise serialize each later load's latency.
+     branch = tl.load(BRANCH + row * H + offs, mask=mask, other=0.0).to(tl.float32)
++    stream = tl.load(STREAM + row * H + offs, mask=mask, other=0.0).to(tl.float32)
++    if POST_NORM_HAS_WEIGHT:
++        post_weight = tl.load(POST_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
++    if USE_RESIDUAL_GATE:
++        if RESIDUAL_GATE_CHANNEL_WISE:
++            alpha = tl.load(ALPHA + offs, mask=mask, other=0.0).to(tl.float32)
++            beta = tl.load(BETA + offs, mask=mask, other=0.0).to(tl.float32)
++        else:
++            alpha = tl.load(ALPHA).to(tl.float32)
++            beta = tl.load(BETA).to(tl.float32)
++    if PRE_NORM_HAS_WEIGHT:
++        pre_weight = tl.load(PRE_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
+ 
+     if POST_NORM_IS_INPUT_SCALE:
+         post_input = branch
+         if POST_NORM_HAS_WEIGHT:
+-            post_weight = tl.load(POST_WEIGHT + offs, mask=mask, other=0.0).to(
+-                tl.float32
+-            )
+             post_input = (post_input * post_weight).to(tl.bfloat16).to(tl.float32)
+         post_sum_sq = tl.sum(tl.where(mask, post_input * post_input, 0.0))
+         post_rstd = tl.rsqrt(post_sum_sq / H + post_norm_eps)
+@@ -95,23 +106,13 @@ def _fused_norm_residual_triton_kernel(
+         post_rstd = tl.rsqrt(post_sum_sq / H + post_norm_eps)
+         normed_branch = branch * post_rstd
+         if POST_NORM_HAS_WEIGHT:
+-            post_weight = tl.load(POST_WEIGHT + offs, mask=mask, other=0.0).to(
+-                tl.float32
+-            )
+             normed_branch = normed_branch * post_weight
+ 
+     # MuseSpark1x norm modules return the input dtype. Branch tensors are bf16,
+     # so preserve the native bf16 round-trip before residual add.
+     normed_branch = normed_branch.to(tl.bfloat16).to(tl.float32)
+ 
+-    stream = tl.load(STREAM + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+     if USE_RESIDUAL_GATE:
+-        if RESIDUAL_GATE_CHANNEL_WISE:
+-            alpha = tl.load(ALPHA + offs, mask=mask, other=0.0).to(tl.float32)
+-            beta = tl.load(BETA + offs, mask=mask, other=0.0).to(tl.float32)
+-        else:
+-            alpha = tl.load(ALPHA).to(tl.float32)
+-            beta = tl.load(BETA).to(tl.float32)
+         new_stream = alpha * stream + beta * normed_branch
+     else:
+         new_stream = stream + normed_branch
+@@ -126,7 +127,6 @@ def _fused_norm_residual_triton_kernel(
+     pre_rstd = tl.rsqrt(pre_sum_sq / H + pre_norm_eps)
+     normed = pre_input * pre_rstd
+     if PRE_NORM_HAS_WEIGHT:
+-        pre_weight = tl.load(PRE_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
+         normed = normed * pre_weight
+ 
+     if PRE_NORM_BF16:

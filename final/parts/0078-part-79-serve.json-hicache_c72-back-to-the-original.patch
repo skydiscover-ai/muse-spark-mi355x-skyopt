@@ -1,0 +1,25 @@
+From cad954fb5f70745c54b5e08d1711b984bedb9276 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Thu, 5 Nov 2026 05:43:00 +0000
+Subject: [PATCH 078/103] part 79: serve.json hicache_c72 back to the
+ original cell (prefill every step)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index 8dade969..f629a58b 100644
+--- a/serve.json
++++ b/serve.json
+@@ -197,8 +197,7 @@
+       "max-running-requests": "36",
+       "cuda-graph-max-bs-decode": "36",
+       "stream-interval": "20",
+-      "prefill-decode-interval": "16",
+-      "swa-full-tokens-ratio": "0.3"
++      "prefill-decode-interval": "0"
+     },
+     "env": {}
+   },

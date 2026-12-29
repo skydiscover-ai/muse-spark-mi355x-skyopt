@@ -1,0 +1,329 @@
+From fc4937463549672539e1a7bc3e4852714c33cad0 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:37 +0000
+Subject: [PATCH 097/103] part 98: fc-SP: DFlash fc projection on the
+ sequence-parallel token shard, with an exception-safe rank probe (default
+ off)
+
+Code, default off (env switch); bit-exact gate passed with the switch on; byte-identical behavior with it off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/srt/environ.py                         |   5 +
+ sglang/srt/models/dflash.py                   |  10 +-
+ sglang/srt/rocm_muse_spark/model.py           | 121 +++++++++++++++++-
+ sglang/srt/speculative/dflash_worker_v2.py    |  17 +++
+ .../ops/muse_spark/test_muse_dflash_fc_sp.py  |  79 ++++++++++++
+ 5 files changed, 228 insertions(+), 4 deletions(-)
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_muse_dflash_fc_sp.py
+
+diff --git a/sglang/srt/environ.py b/sglang/srt/environ.py
+index 8d1e4720..d49efb1e 100644
+--- a/sglang/srt/environ.py
++++ b/sglang/srt/environ.py
+@@ -1928,6 +1928,11 @@ class Envs:
+     # aiter Triton a16w16 kernel's exact twin, warm-up byte-identity probe per width). Costs 1.42 GB per rank; off
+     # by default, set per cell.
+     SGLANG_MUSE_A16W16_TWIN = EnvBool(False)
++    # Sequence-parallel prefill: the DFlash fc projection on each rank's token shard with the full weight, then one
++    # gather of the projected rows, in place of gathering the raw captures and projecting every token per rank; only
++    # at the allow-listed chunk sizes whose rows were measured byte-identical, each re-proven by a rank-agreed probe on
++    # first use. Off by default, set per cell.
++    SGLANG_MUSE_DFLASH_FC_SP = EnvBool(False)
+     SGLANG_MUSE_COMPACT_A4_VERIFY = EnvBool(True)
+     SGLANG_MUSE_A4W4_MOE = EnvBool(True)
+     SGLANG_MUSE_PREFILL_SP = EnvBool(True)
+diff --git a/sglang/srt/models/dflash.py b/sglang/srt/models/dflash.py
+index 545a7cf4..f00802cc 100644
+--- a/sglang/srt/models/dflash.py
++++ b/sglang/srt/models/dflash.py
+@@ -1005,7 +1005,12 @@ class DFlashDraftModel(nn.Module):
+     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+         """Project concatenated target-layer hidden states into draft hidden_size."""
+         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+-        if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
++        pre_projected = (
++            getattr(self, "fc_on_target_shard", False)
++            and target_hidden.ndim == 2
++            and int(target_hidden.shape[-1]) == int(self.config.hidden_size)
++        )
++        if not pre_projected and (target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected):
+             raise ValueError(
+                 "DFLASH target_hidden feature dim mismatch. "
+                 f"Expected shape [N, {expected}] "
+@@ -1017,6 +1022,9 @@ class DFlashDraftModel(nn.Module):
+         weight = getattr(self.fc, "weight", None)
+         parallel = get_parallel()
+         tp_size = int(parallel.tp_size)
++        if pre_projected:
++            # The target projected these rows on its sequence-parallel shards (SGLANG_MUSE_DFLASH_FC_SP).
++            return self.hidden_norm(target_hidden)
+         if (
+             tp_size > 1
+             and getattr(self.fc, "bias", None) is None
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index c3f1d750..42bd65a5 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -807,6 +807,89 @@ def sync_replicated_embedding(embed, *, required: bool = False) -> bool:
+     return True
+ 
+ 
++# DFlash fc on the sequence-parallel token shard (SGLANG_MUSE_DFLASH_FC_SP, off by default). Today each rank runs the
++# fc on ALL T gathered tokens for its 1/TP slice of the output features, then all-gathers the features; on the shard,
++# each rank runs it on its ceil(T / TP) rows (zero-padded tail, as sp_split pads) with the whole weight, then gathers
++# the projected rows (8192 wide instead of 40960). Both are plain F.linear (hipBLASLt heuristic), so the rows are
++# byte-identical only at chunk sizes where the two problem shapes reduce in the same order: measured on MI355X (1,073
++# sizes, 64 rank x shard blocks each) for the whole band 15360-16384 (incl. the 16384 chunk cap) and the exact sizes
++# below; 2188-4608, 14848 and 15000 were not. Each allowed size is re-proven on first use by a rank-agreed probe.
++_DFLASH_FC_SP = envs.SGLANG_MUSE_DFLASH_FC_SP.get()
++_DFLASH_FC_SP_BAND = (15360, 16384)
++_DFLASH_FC_SP_EXACT = frozenset(
++    (2048, 5120, 5632, 6000, 6144, 6656, 7168, 7680, 8192, 8704, 9216, 9728, 10001, 10240, 10752, 11111, 11264,
++     11776, 12288, 12800, 13312, 13824, 14336)
++)
++
++
++def dflash_fc_sp_allowed(num_tokens: int) -> bool:
++    lo, hi = _DFLASH_FC_SP_BAND
++    return lo <= num_tokens <= hi or num_tokens in _DFLASH_FC_SP_EXACT
++
++
++class DFlashFcShardProjector:
++    """The DFlash fc (whole [hidden, K * hidden] weight) applied to this rank's token shard of the packed captures."""
++
++    def __init__(self, weight: torch.Tensor):
++        self.weight = weight
++        self._decided: dict = {}
++
++    def applies(self, num_tokens: int, width: int) -> bool:
++        if not dflash_fc_sp_allowed(num_tokens):
++            return False
++        if width != self.weight.shape[1]:
++            log_once(("dflash_fc_sp_width", width), "DFlash fc on the SP shard: captures %d wide vs fc %s, not used",
++                     width, tuple(self.weight.shape))
++            return False
++        ok = self._decided.get(num_tokens)
++        if ok is None:
++            ok = self._probe(num_tokens)
++            self._decided[num_tokens] = ok
++            log_once(
++                ("dflash_fc_sp_probe", num_tokens),
++                "DFlash fc on the SP shard, T=%d: %s",
++                num_tokens,
++                "rows byte-identical on every rank, ACTIVE" if ok else "not byte-identical, gathered-captures path kept",
++            )
++        return ok
++
++    @torch.no_grad()
++    def _local_ok(self, t: int, world: int, rank: int) -> bool:
++        """This rank's check: its served form (all T rows x its 1/TP output slice) against its slice of every shard's
++        whole-weight form, on random captures of T rows (zero-padded as sp_split pads)."""
++        n, k = self.weight.shape
++        rows, per = n // world, -(-t // world)
++        gen = torch.Generator(device=self.weight.device).manual_seed(t)
++        x = torch.randn((per * world, k), generator=gen, device=self.weight.device, dtype=torch.bfloat16)
++        x[t:] = 0
++        own = F.linear(x[:t], self.weight[rank * rows : (rank + 1) * rows])
++        ok = True
++        for s in range(world):
++            lo, hi = s * per, min(t, (s + 1) * per)
++            if lo >= hi:
++                continue
++            b = F.linear(x[lo : lo + per], self.weight)[: hi - lo, rank * rows : (rank + 1) * rows]
++            ok = ok and torch.equal(b, own[lo:hi])
++        return ok
++
++    def _probe(self, t: int) -> bool:
++        """The rank-local check, then MIN over the TP group so every rank takes the same path. A rank whose check raises
++        (e.g. out of memory for the random captures) votes 0 and still joins the vote, so the group falls back together
++        instead of leaving the other ranks in the collective."""
++        group = get_tp_group()
++        try:
++            ok = self._local_ok(t, group.world_size, group.rank_in_group)
++        except Exception as exc:  # noqa: BLE001 (any rank-local failure means: not proven here)
++            ok = False
++            log_once(("dflash_fc_sp_probe_error", t), "DFlash fc on the SP shard, T=%d: probe failed on this rank (%r)", t, exc)
++        flag = torch.tensor([1 if ok else 0], device=self.weight.device, dtype=torch.int32)
++        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group.device_group)
++        return bool(flag.item())
++
++    def __call__(self, shard: torch.Tensor) -> torch.Tensor:
++        return F.linear(shard.to(self.weight.dtype), self.weight)
++
++
+ class MuseSpark1xRouter(nn.Module):
+     """Router with the checkpoint-native ``[hidden, experts]`` layout."""
+ 
+@@ -2318,9 +2401,16 @@ class MuseSpark1xModel(nn.Module):
+             if sp is not None:
+                 hidden_states = sp_gather(hidden_states, sp.num_tokens)
+                 if self.layers_to_capture:
+-                    # Packing is along features, so gathering the packed token shards
+-                    # equals packing the gathered captures.
+-                    aux_hidden_states = sp_gather(aux_hidden_states, sp.num_tokens)
++                    fc_sp = getattr(self, "dflash_fc_sp", None)
++                    if fc_sp is not None and fc_sp.applies(sp.num_tokens, int(aux_hidden_states.shape[-1])):
++                        # The DFlash fc on this rank's shard, then one gather of the projected rows; the draft's
++                        # project_target_hidden sees hidden-wide rows and only norms them.
++                        log_active("DFlash fc on the SP shard", sp.num_tokens)
++                        aux_hidden_states = sp_gather(fc_sp(aux_hidden_states), sp.num_tokens)
++                    else:
++                        # Packing is along features, so gathering the packed token shards
++                        # equals packing the gathered captures.
++                        aux_hidden_states = sp_gather(aux_hidden_states, sp.num_tokens)
+         else:
+             for i, layer in enumerate(self.layers):
+                 stream = layer(positions, stream, forward_batch)
+@@ -2468,6 +2558,31 @@ class MuseSparkTextForCausalLM(nn.Module):
+         # list on the decoder itself.
+         self.model.language_model.layers_to_capture = list(layer_ids)
+ 
++    def set_dflash_fc_sp(self, weight: torch.Tensor | None) -> bool:
++        """With SGLANG_MUSE_DFLASH_FC_SP: project the DFlash captures on the SP token shard with the draft's whole fc
++        weight (bf16 [hidden, K * hidden], no bias) at the allow-listed chunk sizes. Returns whether it is armed."""
++        if not _DFLASH_FC_SP:
++            return False
++        decoder = self.model.language_model
++        world = get_tp_group().world_size
++        reason = None
++        # (The capture list may be set after the draft worker arms this; the packed captures' width is checked against
++        # the weight at each use instead.)
++        if weight is None:
++            reason = "no fc weight"
++        elif weight.dtype != torch.bfloat16 or weight.dim() != 2:
++            reason = f"fc weight {weight.dtype} {tuple(weight.shape)}"
++        elif weight.shape[1] % int(decoder.config.hidden_size):
++            reason = f"fc weight {tuple(weight.shape)} vs hidden {int(decoder.config.hidden_size)}"
++        elif world < 2 or weight.shape[0] % world:
++            reason = f"TP {world} for fc weight {tuple(weight.shape)}"
++        if reason is not None:
++            log_once("dflash_fc_sp_refused", "DFlash fc on the SP shard NOT armed: %s", reason)
++            return False
++        decoder.dflash_fc_sp = DFlashFcShardProjector(weight)
++        log_once("dflash_fc_sp_armed", "DFlash fc on the SP shard armed (allow-listed chunk sizes, probe on first use)")
++        return True
++
+     def get_aux_hidden_states_width(self) -> int:
+         """Width of the packed DFLASH capture: the decode graph runner allocates one
+         shared [tokens, width] buffer, which every graph size writes in place."""
+diff --git a/sglang/srt/speculative/dflash_worker_v2.py b/sglang/srt/speculative/dflash_worker_v2.py
+index 75c55b73..ff3d6390 100644
+--- a/sglang/srt/speculative/dflash_worker_v2.py
++++ b/sglang/srt/speculative/dflash_worker_v2.py
+@@ -556,6 +556,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+         )
+         self._maybe_merge_trained_mask_embedding()
+         self._cache_full_embed_weight()
++        self._maybe_arm_fc_on_target_shard(target_model)
+         if get_parallel().tp_rank == 0:
+             logger.info(
+                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
+@@ -1539,6 +1540,22 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 mask_emb_path,
+             )
+ 
++    def _maybe_arm_fc_on_target_shard(self, target_model) -> None:
++        """Muse Spark SGLANG_MUSE_DFLASH_FC_SP: the target projects its sequence-parallel captures with the draft's fc
++        (allow-listed chunk sizes, rank-agreed probe); the draft then only norms those hidden-wide rows."""
++        arm = getattr(target_model, "set_dflash_fc_sp", None)
++        if arm is None:
++            if envs.SGLANG_MUSE_DFLASH_FC_SP.get():
++                logger.info("DFlash fc on the SP shard NOT armed: target %s has no set_dflash_fc_sp", type(target_model).__name__)
++            return
++        fc = getattr(self.draft_model, "fc", None)
++        if fc is None or getattr(fc, "bias", None) is not None:
++            if envs.SGLANG_MUSE_DFLASH_FC_SP.get():
++                logger.info("DFlash fc on the SP shard NOT armed: draft fc %s", "missing" if fc is None else "has a bias")
++            return
++        if arm(getattr(fc, "weight", None)):
++            self.draft_model.fc_on_target_shard = True
++
+     def _cache_full_embed_weight(self) -> None:
+         """Cache the full target embedding replicated on GPU during init.
+ 
+diff --git a/test/registered/kernels/ops/muse_spark/test_muse_dflash_fc_sp.py b/test/registered/kernels/ops/muse_spark/test_muse_dflash_fc_sp.py
+new file mode 100644
+index 00000000..8788f94f
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_muse_dflash_fc_sp.py
+@@ -0,0 +1,79 @@
++"""ROCm Muse Spark: DFlash fc on the sequence-parallel shard (SGLANG_MUSE_DFLASH_FC_SP) - allow-list and the rank-agreed probe.
++
++Single process: the TP group and its MIN all-reduce are replaced by fakes (world 8, this process = rank 3), so the vote
++logic is checked without a multi-rank launch:
++  * the allow-list: the measured band and exact sizes only;
++  * a rank whose local check RAISES (e.g. out of memory) votes 0 and still joins the all-reduce exactly once, and the
++    projector then reports the size as not applicable (the whole group falls back);
++  * a passing local check votes 1; the decision is cached per size (one vote per size);
++  * on a GPU, the local check itself is exact at an allowed size on this device (world 8, rank 3 slice).
++"""
++
++import pytest
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
++
++_GPU = torch.cuda.is_available() and torch.version.hip is not None
++pytestmark = pytest.mark.skipif(not _GPU, reason="needs a ROCm GPU")
++
++
++class _FakeGroup:
++    world_size = 8
++    rank_in_group = 3
++    device_group = object()
++
++
++@pytest.fixture()
++def mod(monkeypatch):
++    from sglang.srt.rocm_muse_spark import model as M
++
++    votes = []
++
++    def fake_all_reduce(t, op=None, group=None):
++        assert group is _FakeGroup.device_group and op == torch.distributed.ReduceOp.MIN
++        votes.append(int(t.item()))  # MIN with itself: unchanged
++
++    monkeypatch.setattr(M, "get_tp_group", lambda: _FakeGroup())
++    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
++    return M, votes
++
++
++def test_allow_list(mod):
++    M, _ = mod
++    for t in (15360, 15616, 16000, 16383, 16384, 2048, 8192, 10001, 14336):
++        assert M.dflash_fc_sp_allowed(t), t
++    for t in (2047, 2188, 4096, 4608, 14848, 15000, 15359, 16385, 32000):
++        assert not M.dflash_fc_sp_allowed(t), t
++
++
++def test_raising_rank_votes_zero_and_joins(mod, monkeypatch):
++    M, votes = mod
++    proj = M.DFlashFcShardProjector(torch.zeros(64, 320, device="cuda", dtype=torch.bfloat16))
++
++    def boom(*a, **k):
++        raise torch.cuda.OutOfMemoryError("simulated")
++
++    monkeypatch.setattr(proj, "_local_ok", boom)
++    assert proj.applies(16384, 320) is False
++    assert votes == [0]
++    assert proj.applies(16384, 320) is False and votes == [0]  # decided once per size
++    assert proj.applies(4096, 320) is False and votes == [0]  # not allow-listed: no probe, no vote
++    assert proj.applies(15360, 640) is False and votes == [0]  # captures width != fc K: no probe, no vote
++
++
++def test_passing_rank_votes_one(mod, monkeypatch):
++    M, votes = mod
++    proj = M.DFlashFcShardProjector(torch.zeros(64, 320, device="cuda", dtype=torch.bfloat16))
++    monkeypatch.setattr(proj, "_local_ok", lambda t, world, rank: True)
++    assert proj.applies(15616, 320) is True and votes == [1]
++
++
++def test_local_check_exact_on_device(mod):
++    M, _ = mod
++    torch.manual_seed(0)
++    w = (torch.randn(8192, 40960, device="cuda") * 0.01).to(torch.bfloat16)
++    proj = M.DFlashFcShardProjector(w)
++    assert proj._local_ok(16384, 8, 3) is True

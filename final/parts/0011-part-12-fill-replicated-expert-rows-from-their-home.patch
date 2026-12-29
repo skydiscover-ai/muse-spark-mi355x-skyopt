@@ -1,0 +1,138 @@
+From da0291419b822fca63f48a3ce1f1056ab380d408 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sun, 1 Nov 2026 02:49:49 +0000
+Subject: [PATCH 011/103] part 12: fill replicated-expert rows from their
+ home rows after any load (dummy and sharded loaders included); the fill
+ vote runs on the CPU group
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/srt/rocm_muse_spark/model.py | 73 ++++++++++++++++++++++++++++-
+ 1 file changed, 72 insertions(+), 1 deletion(-)
+
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index 2eae76ec..336f8338 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -1182,6 +1182,11 @@ class MuseSpark1xMoE(nn.Module):
+         self._replica_nl = nl
+         self._replica_logical = list(_replica_map()[0]["slots"][self.layer_idx][self.ep_rank])
+         self._replica_tables = None  # (alt, rep) device tensors, built at post_load
++        # Which replica rows the checkpoint wrote, per tensor (w13_weight, w2_weight, w13_weight_scale, w2_weight_scale)
++        # and replica slot: bit 1 = gate half / full row, bit 2 = up half / full row; 3 = complete. Loaders that bypass
++        # model.load_weights (dummy, sharded_state, remote) write none; prepare_replicas then fills the rows from their
++        # owners' home rows instead of serving uninitialized memory.
++        self._replica_written = [[0] * (nl - self.num_local_experts) for _ in range(4)]
+ 
+     def replica_slot_of(self, logical: int):
+         """Local replica slot (32..nl-1) holding checkpoint expert ``logical`` on this rank, else None."""
+@@ -1195,6 +1200,7 @@ class MuseSpark1xMoE(nn.Module):
+         if getattr(self, "_replica_full", None) is None:
+             return
+         check_replica_layer(_replica_map()[0], self.layer_idx, home_p2l, _REPLICA_CLASSES)
++        self._replica_fill = self._fill_replicas_if_unloaded(home_p2l)
+         nl = self._replica_nl
+         dev = self._replica_full[0].device
+         alt = torch.tensor(_replica_map()[0]["alt"][self.layer_idx], dtype=torch.int32, device=dev)
+@@ -1205,6 +1211,61 @@ class MuseSpark1xMoE(nn.Module):
+         pair = replica_pair_table(alt, rep, nl)
+         self._replica_tables = (alt, rep, pair)  # built once, outside any graph capture
+ 
++    def _fill_replicas_if_unloaded(self, home_p2l) -> str:
++        """Replica rows the checkpoint copy path wrote are kept as they are ("checkpoint"). When no row was written (a
++        loader that bypasses model.load_weights), every replica row is copied from its owner's home row over the EP group
++        ("home"): the same bytes a checkpoint load would have put there. A partial write is a load error. The decision is
++        agreed across the EP group first, so every rank takes the same branch (the fill is a collective)."""
++        # Only populated slots count (the same guard as the fill loop): a slot without a logical expert is never written.
++        live = [j for j, lg in enumerate(self._replica_logical) if lg is not None and int(lg) >= 0]
++        rows = [self._replica_written[t][j] for t in range(4) for j in live]
++        group = get_parallel().moe_ep_group
++        # group totals of complete / unwritten / partially written rows (a rank without live slots adds nothing), summed
++        # on the group's CPU (gloo) group: a device collective here would be the first one on the EP device group and
++        # would create its communicator during the weight load, so its buffers would count as weight memory and shrink
++        # the KV pool. Only the fill below, which runs only when no row was written, uses the device group.
++        votes = torch.tensor([sum(v == 3 for v in rows), sum(v == 0 for v in rows), sum(v in (1, 2) for v in rows)],
++                             dtype=torch.int64)
++        torch.distributed.all_reduce(votes, op=torch.distributed.ReduceOp.SUM, group=group.cpu_group)
++        done, empty, partial = (int(v) for v in votes)
++        if partial or (done and empty):
++            raise RuntimeError(
++                f"--expert-replicas layer {self.layer_idx}: replica slots partially loaded from the checkpoint "
++                f"(group rows: {done} complete, {empty} unwritten, {partial} half-written)"
++            )
++        if not empty:
++            return "checkpoint"
++        self._fill_replicas_from_home(home_p2l, group)
++        return "home"
++
++    def _fill_replicas_from_home(self, home_p2l, group) -> None:
++        """Copy each replica row from its owner's home row: replica slot j of rank r holds logical expert
++        slots[layer][r][j], homed at physical slot p = home_p2l.index(logical) = row p % nloc of rank p // nloc.
++        Every rank derives the same (r, j, tensor) schedule from the replica map and the placement, so one
++        batch_isend_irecv per layer matches every send with its receive."""
++        nloc = self.num_local_experts
++        me = int(self.ep_rank)
++        slots = _replica_map()[0]["slots"][self.layer_idx]
++        owner = {int(lg): divmod(p, nloc) for p, lg in enumerate(home_p2l)}
++        ops = []
++        for r, row in enumerate(slots):
++            for j, lg in enumerate(row):
++                if lg is None or int(lg) < 0:
++                    continue
++                o, k = owner[int(lg)]
++                for t in self._replica_full:
++                    if r == me and o == me:
++                        t[nloc + j].copy_(t[k])
++                    elif o == me:
++                        ops.append(torch.distributed.P2POp(torch.distributed.isend, t[k], group.ranks[r], group.device_group))
++                    elif r == me:
++                        ops.append(torch.distributed.P2POp(torch.distributed.irecv, t[nloc + j], group.ranks[o], group.device_group))
++        if ops:
++            for req in torch.distributed.batch_isend_irecv(ops):
++                req.wait()
++        if self._replica_full[0].is_cuda:
++            torch.cuda.synchronize(self._replica_full[0].device)
++
+     def _uses_replicas(self, x: torch.Tensor) -> bool:
+         return (
+             getattr(self, "_replica_tables", None) is not None
+@@ -2367,8 +2428,10 @@ class MuseSparkTextForCausalLM(nn.Module):
+         moe = self._replica_moe_for(name)
+         if moe is not None and loaded_weight.shape[0] == self.config.num_local_experts:
+             full = moe._replica_full[self._REPLICA_TENSORS[name.rsplit(".", 1)[-1]]]
++            idx = self._REPLICA_TENSORS[name.rsplit(".", 1)[-1]]
+             for j, logical in enumerate(moe._replica_logical):  # checkpoint (logical) order
+                 full[moe.num_local_experts + j].copy_(loaded_weight[logical])
++                moe._replica_written[idx][j] = 3
+         perm, _ = _expert_placement_for(name)
+         if perm is not None and loaded_weight.shape[0] == self.config.num_local_experts:
+             loaded_weight = loaded_weight[torch.tensor(perm)]
+@@ -2409,12 +2472,15 @@ class MuseSparkTextForCausalLM(nn.Module):
+         if moe is not None and suffix in ("weight", "weight_scale"):
+             slot = moe.replica_slot_of(expert_id)  # checkpoint (logical) id
+             if slot is not None:
+-                full = moe._replica_full[self._REPLICA_TENSORS[f"{'w13' if is_w13 else 'w2'}_{suffix}"]]
++                idx = self._REPLICA_TENSORS[f"{'w13' if is_w13 else 'w2'}_{suffix}"]
++                full = moe._replica_full[idx]
+                 target = full[slot]
+                 if is_w13:
+                     half = target.shape[0] // 2
+                     target = target.narrow(0, 0 if projection == "gate_proj" else half, half)
+                 target.copy_(loaded_weight)
++                written = moe._replica_written[idx]
++                written[slot - moe.num_local_experts] |= (1 if projection == "gate_proj" else 2) if is_w13 else 3
+         _, inv = _expert_placement_for(name)
+         if inv is not None:
+             expert_id = inv[expert_id]  # relabeled slot this expert moves to
+@@ -2603,6 +2669,11 @@ class MuseSparkTextForCausalLM(nn.Module):
+                 "Muse replicated experts: %d replica slots per rank per layer (nl=%d) from %s",
+                 int(_replica_map()[0]["nl"]) - 32, int(_replica_map()[0]["nl"]), _replica_map()[1],
+             )
++            fills = [getattr(m, "_replica_fill", None) for m in moe_layers if getattr(m, "_replica_full", None) is not None]
++            logger.info(
++                "Muse replicated experts: replica rows checkpoint-loaded on %d layers, filled from home rows on %d layers",
++                fills.count("checkpoint"), fills.count("home"),
++            )
+         if router_pooler.JOINT_ROUTER_POOLER:
+             for moe in moe_layers:
+                 router_pooler.prepare_joint_router_pooler(moe)

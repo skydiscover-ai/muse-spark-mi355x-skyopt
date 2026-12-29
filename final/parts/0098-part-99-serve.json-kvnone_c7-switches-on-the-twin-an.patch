@@ -1,0 +1,28 @@
+From 94c20e6b69975f6324d3787db0b199f34f6c3df7 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:37 +0000
+Subject: [PATCH 098/103] part 99: serve.json kvnone_c7 switches on the twin
+ and the replicated embedding
+
+Settings only (serve.json cell), exactly as measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/serve.json b/serve.json
+index dd48bd13..04e5d071 100644
+--- a/serve.json
++++ b/serve.json
+@@ -249,7 +249,9 @@
+       "spec-collective-swap": true
+     },
+     "env": {
+-      "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
++      "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000",
++      "SGLANG_MUSE_A16W16_TWIN": "1",
++      "SGLANG_MUSE_REPLICATED_EMBED": "1"
+     }
+   },
+   "kvnone_c5": {

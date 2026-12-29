@@ -1,0 +1,765 @@
+From cf05c174a4953341d3d561a4b5d8c8bb8783d3ac Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:24 +0000
+Subject: [PATCH 032/103] part 33: HIP lm_head-tail selection with a
+ load-time byte-identity self-check
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../jit/csrc/muse_spark/lm_head_select.cuh    | 440 ++++++++++++++++++
+ .../kernels/ops/speculative/lm_head_select.py | 168 +++++++
+ sglang/srt/layers/logits_processor.py         |  40 +-
+ sglang/srt/models/dflash.py                   |  22 +-
+ sglang/srt/speculative/dflash_worker_v2.py    |   4 +
+ 5 files changed, 663 insertions(+), 11 deletions(-)
+ create mode 100644 sglang/kernels/jit/csrc/muse_spark/lm_head_select.cuh
+ create mode 100644 sglang/kernels/ops/speculative/lm_head_select.py
+
+diff --git a/sglang/kernels/jit/csrc/muse_spark/lm_head_select.cuh b/sglang/kernels/jit/csrc/muse_spark/lm_head_select.cuh
+new file mode 100644
+index 00000000..52ebeae8
+--- /dev/null
++++ b/sglang/kernels/jit/csrc/muse_spark/lm_head_select.cuh
+@@ -0,0 +1,440 @@
++// gfx950 top-k selection over the vocab-sharded lm_head logits of the DFlash decode step: the per-rank selection
++// and the post-gather merges of the sparse verify (k = 64) and of the draft candidate head (k = 16).
++//
++// Keys are the served kernels' own order-preserving int64 encodings and carry the vocab id, so they are unique
++// within a row: the selected set, its order and every emitted byte equal any exact top-k of the same keys
++// (sparse_verify_select.py's K1/K2 and the merge; dflash.py's row_topk_keys and merge_candidates).
++//
++// Select (per rank, rows x 8 column chunks, 512 threads): each chunk's keys stay in registers. The K-th largest of
++// the 512 per-thread maxima bounds the chunk's K-th largest key from below (K distinct threads hold a key at least
++// that large), so the keys at or above it -- typically K plus a few -- are compacted and sorted in one wave. A
++// chunk with more than 256 such keys (only massive exact ties) ranks them exactly against the whole chunk instead.
++// A one-wave row merge combines the 8 chunk lists. Lane exchanges use DPP (xor 1, 2, 4, 8) and ds_bpermute (16,
++// 32); sorts alternate direction so every merge is an elementwise max plus a bitonic clean-up.
++//
++// The verify cap is the dense gather's Triton expression x / cap -> libdevice tanh -> * cap as Triton lowers it on
++// gfx950, including its llvm.exp.f32 expansion; equal to the Triton kernel on all 2^32 inputs. The draft unary
++// transform is the torch op sequence merge_candidates runs (mul, scalar division as a product with fp32(1 / cap),
++// tanh, mul); equal on all 2^32 inputs.
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include <hip/hip_runtime.h>
++#include <stdint.h>
++
++#pragma clang fp contract(off)
++
++namespace {
++
++using u64 = unsigned long long;
++
++constexpr int kChunks = 8;     // column chunks per row
++constexpr int kThreads = 512;  // threads per chunk
++constexpr int kPer = 7;        // keys per thread: 8 x 512 x 7 = 28672 >= the 25256-column shard
++constexpr int kCand = 256;     // compacted candidates sorted in one wave
++
++__device__ __forceinline__ u64 umax64(u64 a, u64 b) { return a > b ? a : b; }
++__device__ __forceinline__ u64 umin64(u64 a, u64 b) { return a < b ? a : b; }
++
++// ---- the served cap expression ----
++__device__ __forceinline__ float exp_triton(float a) {
++  const float l2e = 0x1.715476p+0f, l2e_lo = 0x1.4ae0bep-26f;
++  const float ph = __fmul_rn(a, l2e);
++  float pl = __builtin_fmaf(a, l2e, -ph);
++  const float e = __builtin_rintf(ph);
++  pl = __builtin_fmaf(a, l2e_lo, pl);
++  const float d = __builtin_fmaf(a, l2e, -e);
++  float r = __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f(__fadd_rn(d, pl)), (int)e);
++  r = !(-0x1.9d1da0p+6f > a) ? r : 0.0f;
++  r = !(0x1.62e430p+6f < a) ? r : __builtin_inff();
++  return r;
++}
++
++// ocml's tanh body with the expansion above
++__device__ __forceinline__ float tanh_triton(float x) {
++  const float a = fabsf(x);
++  float r;
++  if (a < 0.625f) {
++    const float s = x * x;
++    float p = __builtin_fmaf(s, -0x1.758e7ap-8f, 0x1.521192p-6f);
++    p = __builtin_fmaf(s, p, -0x1.b8389cp-5f);
++    p = __builtin_fmaf(s, p, 0x1.110704p-3f);
++    p = __builtin_fmaf(s, p, -0x1.555532p-2f);
++    r = __builtin_fmaf(s, a * p, a);
++  } else {
++    r = __builtin_fmaf(-2.0f, __builtin_amdgcn_rcpf(exp_triton(a * 2.0f) + 1.0f), 1.0f);
++  }
++  return copysignf(r, x);
++}
++
++__device__ __forceinline__ u64 verify_key(float x, unsigned int gid) {
++  const unsigned int b = __float_as_uint(__fadd_rn(x, 0.0f));
++  const u64 srt = (u64)(b ^ ((unsigned int)((int)b >> 31) | 0x80000000u));
++  return (srt << 18) | (u64)(0x3FFFFu - gid);
++}
++
++// row_topk_keys' signed key, biased to unsigned order
++__device__ __forceinline__ u64 draft_key(float x, unsigned int gid) {
++  const int bits = __float_as_int(__fadd_rn(x, 0.0f));
++  const int ordered = bits ^ ((bits >> 31) & 0x7FFFFFFF);
++  return ((u64)(unsigned int)(ordered ^ 0x80000000) << 32) | (u64)(0x7FFFFFFFu - gid);
++}
++
++// ---- lane exchange ----
++template <int CTRL>
++__device__ __forceinline__ unsigned int dpp32(unsigned int x) {
++  return (unsigned int)__builtin_amdgcn_mov_dpp((int)x, CTRL, 0xF, 0xF, false);
++}
++template <int CTRL>
++__device__ __forceinline__ u64 dpp64(u64 x) {
++  return ((u64)dpp32<CTRL>((unsigned int)(x >> 32)) << 32) | dpp32<CTRL>((unsigned int)x);
++}
++// value of lane ^ S: quad_perm for 1 and 2, row_ror:8 for 8, row_ror:4 or row_ror:12 for 4 (whichever brings
++// lane ^ 4 here), ds_bpermute for 16 and 32
++template <int S>
++__device__ __forceinline__ u64 xs64(u64 v, int lane) {
++  if constexpr (S == 1) {
++    return dpp64<0xB1>(v);
++  } else if constexpr (S == 2) {
++    return dpp64<0x4E>(v);
++  } else if constexpr (S == 8) {
++    return dpp64<0x128>(v);
++  } else if constexpr (S == 4) {
++    const bool from4 = (int)dpp32<0x124>((unsigned int)lane) == (lane ^ 4);
++    const u64 a = dpp64<0x124>(v), b = dpp64<0x12C>(v);
++    return from4 ? a : b;
++  } else {
++    return __shfl_xor(v, S, 64);
++  }
++}
++
++// one bitonic stage: blocks of SIZE, partner distance S, overall direction desc_all
++template <int SIZE, int S>
++__device__ __forceinline__ u64 bstage(u64 v, int lane, bool desc_all) {
++  const u64 o = xs64<S>(v, lane);
++  const bool desc = (SIZE == 64) ? desc_all : (((lane & SIZE) == 0) == desc_all);
++  return (((lane & S) == 0) == desc) ? umax64(v, o) : umin64(v, o);
++}
++
++// bitonic clean-up of L-lane groups (L = SIZE <= 64) into direction desc
++template <int SIZE>
++__device__ __forceinline__ u64 bmerge(u64 v, int lane, bool desc) {
++  if constexpr (SIZE >= 64) v = bstage<64, 32>(v, lane, desc);
++  if constexpr (SIZE >= 32) v = bstage<64, 16>(v, lane, desc);
++  if constexpr (SIZE >= 16) v = bstage<64, 8>(v, lane, desc);
++  if constexpr (SIZE >= 8) v = bstage<64, 4>(v, lane, desc);
++  if constexpr (SIZE >= 4) v = bstage<64, 2>(v, lane, desc);
++  return bstage<64, 1>(v, lane, desc);
++}
++
++// bitonic sort of a whole wave into direction desc
++__device__ __forceinline__ u64 bsort64(u64 v, int lane, bool desc) {
++  v = bstage<2, 1>(v, lane, desc);
++  v = bstage<4, 2>(v, lane, desc);
++  v = bstage<4, 1>(v, lane, desc);
++  v = bstage<8, 4>(v, lane, desc);
++  v = bstage<8, 2>(v, lane, desc);
++  v = bstage<8, 1>(v, lane, desc);
++  v = bstage<16, 8>(v, lane, desc);
++  v = bstage<16, 4>(v, lane, desc);
++  v = bstage<16, 2>(v, lane, desc);
++  v = bstage<16, 1>(v, lane, desc);
++  v = bstage<32, 16>(v, lane, desc);
++  v = bstage<32, 8>(v, lane, desc);
++  v = bstage<32, 4>(v, lane, desc);
++  v = bstage<32, 2>(v, lane, desc);
++  v = bstage<32, 1>(v, lane, desc);
++  return bmerge<64>(v, lane, desc);
++}
++
++__device__ __forceinline__ u64 wave_max(u64 m, int lane) {
++  m = umax64(m, xs64<32>(m, lane));
++  m = umax64(m, xs64<16>(m, lane));
++  m = umax64(m, xs64<8>(m, lane));
++  m = umax64(m, xs64<4>(m, lane));
++  m = umax64(m, xs64<2>(m, lane));
++  return umax64(m, xs64<1>(m, lane));
++}
++
++// sorts n <= 64 * E candidates (index e * 64 + lane) descending in one wave; lanes < K store the top K
++template <int E, int K>
++__device__ __forceinline__ void wave_topk_store(const u64* cand, int n, int lane, u64* dst) {
++  u64 v[E];
++#pragma unroll
++  for (int e = 0; e < E; ++e) v[e] = (e * 64 + lane < n) ? cand[e * 64 + lane] : 0ull;
++#pragma unroll
++  for (int e = 0; e < E; ++e) v[e] = bsort64(v[e], lane, (e & 1) == 0);
++#pragma unroll
++  for (int size = 128; size <= 64 * E; size <<= 1) {
++#pragma unroll
++    for (int es = size / 128; es >= 1; es >>= 1) {
++#pragma unroll
++      for (int e = 0; e < E; ++e) {
++        if ((e & es) == 0) {
++          const bool desc = ((e * 64) & size) == 0;
++          const u64 a = v[e], b = v[e | es];
++          v[e] = desc ? umax64(a, b) : umin64(a, b);
++          v[e | es] = desc ? umin64(a, b) : umax64(a, b);
++        }
++      }
++    }
++#pragma unroll
++    for (int e = 0; e < E; ++e) v[e] = bmerge<64>(v[e], lane, ((e * 64) & size) == 0);
++  }
++  if (lane < K) dst[lane] = v[0];
++}
++
++struct SelectParams {
++  const void* logits;   // [M, width] fp32 (verify) or bf16 (draft), contiguous rows
++  const float* temps;   // [M] fp32 or null (verify)
++  u64* part;            // [M, kChunks, K] chunk lists, descending (unsigned order)
++  u64* argpart;         // [M, kChunks] capped-value argmax key per chunk (verify)
++  int width;
++  int cw;               // columns per chunk
++  int col_offset;       // vocab id of column 0
++  float cap;            // final-logit softcap (verify; 0 = none)
++};
++
++template <int K, bool kVerify>
++__global__ __launch_bounds__(kThreads) void select_kernel(const __grid_constant__ SelectParams p) {
++  constexpr int NW = kThreads / 64;
++  const int row = blockIdx.x;
++  const int chunk = blockIdx.y;
++  const int tid = threadIdx.x;
++  const int lane = tid & 63;
++  const int wave = tid >> 6;
++  __shared__ u64 wl[NW][64];
++  __shared__ u64 cand[kCand];
++  __shared__ u64 red[NW];
++  __shared__ u64 t0_s;
++  __shared__ int ncand;
++  const int c0 = chunk * p.cw;
++  const int c1 = min(p.width, c0 + p.cw);
++  const long long base = (long long)row * p.width;
++
++  // every load in flight before any use
++  float xs[kPer];
++#pragma unroll
++  for (int i = 0; i < kPer; ++i) {
++    const int col = c0 + tid + i * kThreads;
++    if constexpr (kVerify) {
++      xs[i] = col < c1 ? static_cast<const float*>(p.logits)[base + col] : 0.0f;
++    } else {
++      const uint16_t raw = col < c1 ? static_cast<const uint16_t*>(p.logits)[base + col] : 0;
++      xs[i] = __uint_as_float((unsigned int)raw << 16);
++    }
++  }
++  const float t = (kVerify && p.temps != nullptr) ? p.temps[row] : 1.0f;
++  u64 key[kPer];
++  u64 capmax = 0, tmax = 0;
++#pragma unroll
++  for (int i = 0; i < kPer; ++i) {
++    const int col = c0 + tid + i * kThreads;
++    key[i] = 0;
++    if (col < c1) {
++      const unsigned int gid = (unsigned int)(p.col_offset + col);
++      if constexpr (kVerify) {
++        float x = xs[i];
++        if (p.cap != 0.0f) x = __fmul_rn(tanh_triton(__fdiv_rn(x, p.cap)), p.cap);
++        const u64 ck = verify_key(x, gid);
++        capmax = umax64(capmax, ck);
++        // keyed on the temperature-scaled value (correctly rounded, as K1a): a no-op at t = 1
++        key[i] = p.temps != nullptr ? verify_key(__fdiv_rn(__fadd_rn(x, 0.0f), t), gid) : ck;
++      } else {
++        key[i] = draft_key(xs[i], gid);
++      }
++      tmax = umax64(tmax, key[i]);
++    }
++  }
++  if (tid == 0) ncand = 0;
++  // even waves sort descending, odd ascending: each tree merge is an elementwise max plus a clean-up
++  wl[wave][lane] = bsort64(tmax, lane, (wave & 1) == 0);
++  if constexpr (kVerify) {
++    const u64 m = wave_max(capmax, lane);
++    if (lane == 0) red[wave] = m;
++  }
++  __syncthreads();
++#pragma unroll
++  for (int span = 1; span < NW; span <<= 1) {
++    if ((wave & (2 * span - 1)) == 0)
++      wl[wave][lane] = bmerge<64>(umax64(wl[wave][lane], wl[wave + span][lane]), lane, ((wave / (2 * span)) & 1) == 0);
++    __syncthreads();
++  }
++  if (tid == 0) t0_s = wl[0][K - 1] ? wl[0][K - 1] : 1ull;
++  __syncthreads();
++  const u64 t0 = t0_s;
++#pragma unroll
++  for (int i = 0; i < kPer; ++i) {
++    if (key[i] >= t0) {
++      const int slot = atomicAdd(&ncand, 1);
++      if (slot < kCand) cand[slot] = key[i];
++    }
++  }
++  __syncthreads();
++  const int n = ncand;
++  u64* dst = p.part + ((long long)row * kChunks + chunk) * K;
++  if (n <= kCand) {
++    if (wave == 0) {
++      if (n <= 64) wave_topk_store<1, K>(cand, n, lane, dst);
++      else if (n <= 128) wave_topk_store<2, K>(cand, n, lane, dst);
++      else wave_topk_store<4, K>(cand, n, lane, dst);
++    }
++  } else {
++    // massive exact ties: rank every candidate against the whole chunk (exact; never seen on real logits)
++    __shared__ int wsum[NW];
++    __shared__ u64 probe;
++#pragma unroll
++    for (int i = 0; i < kPer; ++i) {
++      for (int owner = 0; owner < kThreads; ++owner) {
++        if (tid == owner) probe = key[i];
++        __syncthreads();
++        const u64 c = probe;
++        __syncthreads();
++        if (c < t0) continue;
++        int cnt = 0;
++#pragma unroll
++        for (int j = 0; j < kPer; ++j) cnt += key[j] > c;
++        for (int d = 32; d >= 1; d >>= 1) cnt += __shfl_xor(cnt, d, 64);
++        if (lane == 0) wsum[wave] = cnt;
++        __syncthreads();
++        if (tid == 0) {
++          int rank = 0;
++          for (int w = 0; w < NW; ++w) rank += wsum[w];
++          if (rank < K) dst[rank] = c;
++        }
++        __syncthreads();
++      }
++    }
++  }
++  if (kVerify && tid == 0) {
++    u64 m = red[0];
++    for (int w = 1; w < NW; ++w) m = umax64(m, red[w]);
++    p.argpart[(long long)row * kChunks + chunk] = m;
++  }
++}
++
++// top L of 8 descending L-lists per row (L-lane groups; list s of the group's row at src(s, i)); lists 4..7 are read
++// reversed so the first level needs no exchange, and levels alternate output direction
++template <int L, typename Load>
++__device__ __forceinline__ u64 merge8(Load src, int lane) {
++  const int i = lane % L;
++  u64 v[4];
++#pragma unroll
++  for (int s = 0; s < 4; ++s) v[s] = bmerge<L>(umax64(src(s, i), src(s + 4, L - 1 - i)), lane, s < 2);
++  v[0] = bmerge<L>(umax64(v[0], v[2]), lane, true);
++  v[1] = bmerge<L>(umax64(v[1], v[3]), lane, false);
++  return bmerge<L>(umax64(v[0], v[1]), lane, true);
++}
++
++// row merge of the chunk lists: verify -> [M, 66] (top 64, capped argmax key, 0); draft -> [M, 16] signed keys
++template <int K, bool kVerify>
++__global__ __launch_bounds__(64) void chunk_merge_kernel(const u64* __restrict__ part, const u64* __restrict__ argpart,
++                                                         long long* __restrict__ out, int m_rows) {
++  constexpr int RPW = 64 / K;
++  const int lane = threadIdx.x;
++  const int row = min((int)blockIdx.x * RPW + lane / K, m_rows - 1);
++  const u64* rp = part + (long long)row * kChunks * K;
++  const u64 k = merge8<K>([&](int s, int i) { return rp[s * K + i]; }, lane);
++  if ((int)blockIdx.x * RPW + lane / K >= m_rows) return;
++  const int i = lane % K;
++  if constexpr (kVerify) {
++    long long* dst = out + (long long)row * 66;
++    dst[i] = (long long)k;
++    if (i == 0) {
++      u64 m = 0;
++      for (int s = 0; s < kChunks; ++s) m = umax64(m, argpart[(long long)row * kChunks + s]);
++      dst[K] = (long long)m;
++      dst[K + 1] = 0;
++    }
++  } else {
++    out[(long long)row * K + i] = (long long)(k ^ 0x8000000000000000ull);
++  }
++}
++
++// gathered [8 ranks, M, 66] verify payloads -> vals fp32 [M, 64], ids int64 [M, 64] (gathered_keys_merge's outputs)
++__global__ __launch_bounds__(64) void verify_merge_kernel(const u64* __restrict__ g, float* __restrict__ vals,
++                                                          long long* __restrict__ ids, int m_rows) {
++  const int row = blockIdx.x;
++  const int lane = threadIdx.x;
++  const u64 k = merge8<64>([&](int s, int i) { return g[((long long)s * m_rows + row) * 66 + i]; }, lane);
++  const u64 u = k >> 18;
++  const unsigned int b = (u >= 0x80000000ull) ? (unsigned int)(u - 0x80000000ull) : (unsigned int)(u ^ 0xFFFFFFFFull);
++  vals[(long long)row * 64 + lane] = __uint_as_float(b);
++  ids[(long long)row * 64 + lane] = (long long)(0x3FFFFull - (k & 0x3FFFFull));
++}
++
++// gathered draft keys [M, 8 * 16] (signed, rank-major) -> ids int64 [M, 16], vals fp32 [M, 16] after the unary
++// transform; four rows per wave
++__global__ __launch_bounds__(64) void draft_merge_kernel(const long long* __restrict__ keys, long long* __restrict__ ids,
++                                                         float* __restrict__ vals, int m_rows, float mult, float inv_cap,
++                                                         float cap, int has_mult, int has_cap) {
++  const int lane = threadIdx.x;
++  const int row = min((int)blockIdx.x * 4 + lane / 16, m_rows - 1);
++  const long long* rk = keys + (long long)row * 128;
++  const u64 k = merge8<16>([&](int s, int i) { return (u64)rk[s * 16 + i] ^ 0x8000000000000000ull; }, lane) ^
++                0x8000000000000000ull;
++  if ((int)blockIdx.x * 4 + lane / 16 >= m_rows) return;
++  const int i = lane % 16;
++  const int ordered = (int)((long long)k >> 32);
++  float x = __int_as_float(ordered ^ ((ordered >> 31) & 0x7FFFFFFF));
++  if (has_mult) x = __fmul_rn(x, mult);
++  if (has_cap) x = __fmul_rn(tanhf(__fmul_rn(x, inv_cap)), cap);
++  vals[(long long)row * 16 + i] = x;
++  ids[(long long)row * 16 + i] = (long long)(0x7FFFFFFFull - (k & 0xFFFFFFFFull));
++}
++
++}  // namespace
++
++namespace sglang {
++
++// Launch wrappers (exported by load_jit; Python: sglang/kernels/ops/speculative/lm_head_select.py, which checks the
++// shapes, dtypes and coverage: width <= 8 x 512 x 7, contiguous rows).
++void muse_lm_head_select_verify(tvm::ffi::TensorView logits, tvm::ffi::TensorView temps, tvm::ffi::TensorView part,
++                                tvm::ffi::TensorView argpart, tvm::ffi::TensorView out, int64_t col_offset,
++                                double cap, int64_t has_temps) {
++  const int m = static_cast<int>(logits.size(0)), width = static_cast<int>(logits.size(1));
++  const int cw = (width + kChunks - 1) / kChunks;
++  host::RuntimeCheck(cw <= kPer * kThreads, "lm_head select: shard width not covered");
++  const SelectParams p{logits.data_ptr(), has_temps ? static_cast<const float*>(temps.data_ptr()) : nullptr,
++                       static_cast<u64*>(part.data_ptr()), static_cast<u64*>(argpart.data_ptr()), width, cw,
++                       static_cast<int>(col_offset), static_cast<float>(cap)};
++  host::LaunchKernel(dim3(m, kChunks), dim3(kThreads), logits.device())(select_kernel<64, true>, p);
++  host::LaunchKernel(dim3(m), dim3(64), logits.device())(
++      chunk_merge_kernel<64, true>, static_cast<const u64*>(part.data_ptr()),
++      static_cast<const u64*>(argpart.data_ptr()), static_cast<long long*>(out.data_ptr()), m);
++}
++
++void muse_lm_head_select_draft(tvm::ffi::TensorView logits, tvm::ffi::TensorView part, tvm::ffi::TensorView out,
++                               int64_t col_offset) {
++  const int m = static_cast<int>(logits.size(0)), width = static_cast<int>(logits.size(1));
++  const int cw = (width + kChunks - 1) / kChunks;
++  host::RuntimeCheck(cw <= kPer * kThreads, "lm_head select: shard width not covered");
++  const SelectParams p{logits.data_ptr(), nullptr, static_cast<u64*>(part.data_ptr()), nullptr, width, cw,
++                       static_cast<int>(col_offset), 0.0f};
++  host::LaunchKernel(dim3(m, kChunks), dim3(kThreads), logits.device())(select_kernel<16, false>, p);
++  host::LaunchKernel(dim3((m + 3) / 4), dim3(64), logits.device())(
++      chunk_merge_kernel<16, false>, static_cast<const u64*>(part.data_ptr()), static_cast<const u64*>(nullptr),
++      static_cast<long long*>(out.data_ptr()), m);
++}
++
++void muse_lm_head_merge_verify(tvm::ffi::TensorView gathered, tvm::ffi::TensorView vals, tvm::ffi::TensorView ids) {
++  const int m = static_cast<int>(gathered.size(1));
++  host::RuntimeCheck(gathered.size(0) == 8 && gathered.size(2) == 66, "lm_head merge: [8, M, 66] payload expected");
++  host::LaunchKernel(dim3(m), dim3(64), gathered.device())(
++      verify_merge_kernel, static_cast<const u64*>(gathered.data_ptr()), static_cast<float*>(vals.data_ptr()),
++      static_cast<long long*>(ids.data_ptr()), m);
++}
++
++void muse_lm_head_merge_draft(tvm::ffi::TensorView keys, tvm::ffi::TensorView ids, tvm::ffi::TensorView vals,
++                              double mult, double inv_cap, double cap, int64_t has_mult, int64_t has_cap) {
++  const int m = static_cast<int>(keys.size(0));
++  host::RuntimeCheck(keys.size(1) == 128, "lm_head merge: [M, 8 x 16] keys expected");
++  host::LaunchKernel(dim3((m + 3) / 4), dim3(64), keys.device())(
++      draft_merge_kernel, static_cast<const long long*>(keys.data_ptr()), static_cast<long long*>(ids.data_ptr()),
++      static_cast<float*>(vals.data_ptr()), m, static_cast<float>(mult), static_cast<float>(inv_cap),
++      static_cast<float>(cap), static_cast<int>(has_mult), static_cast<int>(has_cap));
++}
++
++}  // namespace sglang
+diff --git a/sglang/kernels/ops/speculative/lm_head_select.py b/sglang/kernels/ops/speculative/lm_head_select.py
+new file mode 100644
+index 00000000..c666e78a
+--- /dev/null
++++ b/sglang/kernels/ops/speculative/lm_head_select.py
+@@ -0,0 +1,168 @@
++"""gfx950 HIP top-k selection for the DFlash lm_head heads (``kernels/jit/csrc/muse_spark/lm_head_select.cuh``).
++
++Drop-in, byte-identical replacements on the vocab-sharded decode path:
++  * ``shard_topk64_keys``     == ``scaled_shard_topk_keys(..., k=64)`` (the sparse verify's per-rank K1 payload)
++  * ``gathered_merge64``      == ``gathered_keys_merge`` (the post-gather top-64 + decode)
++  * ``draft_topk16_keys``     == ``row_topk_keys(..., k=16)`` (the draft candidate head's per-rank keys)
++  * ``draft_merge16``         == ``merge_candidates(..., k=16)`` including its torch unary transform
++The keys carry the vocab id, so every exact top-k emits the same bytes; the verify cap and the draft transform
++reproduce the served float operations exactly (see the .cuh header).
++"""
++
++from __future__ import annotations
++
++import logging
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit
++
++logger = logging.getLogger(__name__)
++
++CHUNKS, THREADS, PER = 8, 512, 7
++MAX_WIDTH = CHUNKS * THREADS * PER
++
++_available = None
++
++
++@cache_once
++def _module():
++    return load_jit(
++        "muse_lm_head_select",
++        cuda_files=["muse_spark/lm_head_select.cuh"],
++        cuda_wrappers=[
++            ("select_verify", "muse_lm_head_select_verify"),
++            ("select_draft", "muse_lm_head_select_draft"),
++            ("merge_verify", "muse_lm_head_merge_verify"),
++            ("merge_draft", "muse_lm_head_merge_draft"),
++        ],
++    )
++
++
++def _unavailable_reason():
++    if torch.version.hip is None or not torch.cuda.is_available():
++        return "not a ROCm device"
++    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
++    if arch != "gfx950":  # the DPP lane exchanges and the cap expansion are pinned to gfx950
++        return f"device arch {arch} (needs gfx950)"
++    try:
++        _module()
++    except Exception as e:  # build or load failure: fall back, never fail the model load
++        return f"build/load failed: {str(e).strip()[-400:]}"
++    try:
++        mismatch = _self_check()
++    except Exception as e:  # noqa: BLE001 - a failing check disables the kernels, never the model load
++        return f"self-check failed to run: {str(e).strip()[-400:]}"
++    return f"not byte-identical to the Triton kernels here ({mismatch})" if mismatch else None
++
++
++def _self_check():
++    """Run both implementations on synthetic shards (wide value range through the cap, quarter-step ties, a fully
++    tied row, temperature 1 and 0.7) on this device; returns the first mismatching op or None."""
++    from sglang.kernels.ops.speculative.dflash import merge_candidates, row_topk_keys
++    from sglang.kernels.ops.speculative.sparse_verify_select import gathered_keys_merge, scaled_shard_topk_keys
++
++    dev = torch.device("cuda", torch.cuda.current_device())
++    gen = torch.Generator(device=dev).manual_seed(0)
++    width, cap = 25256, 20.0
++    scale = torch.logspace(-2, 3, 61, device=dev).view(-1, 1)  # rows up to |x| ~ 1e3: every cap branch
++    rows = torch.randn((61, width), device=dev, generator=gen) * scale
++    rows = torch.cat((rows, torch.round(rows[:2] * 4.0) / 4.0, torch.full((1, width), 5.0, device=dev)))
++    for t in (1.0, 0.7):
++        temps = torch.full((rows.shape[0],), t, device=dev)
++        pays = []
++        for r in range(8):
++            shard = torch.roll(rows, shifts=r * 977, dims=1).contiguous()
++            ref = scaled_shard_topk_keys(shard, r * width, cap, 64, temps=temps)
++            got = shard_topk64_keys(shard, r * width, cap, temps)
++            if not torch.equal(ref, got):
++                return f"verify select, t={t}"
++            pays.append(ref)
++        gathered = torch.stack(pays).contiguous()
++        rv, ri = gathered_keys_merge(gathered, 64)
++        hv, hi = gathered_merge64(gathered)
++        if not (torch.equal(rv.view(torch.int32), hv.view(torch.int32)) and torch.equal(ri, hi)):
++            return f"verify merge, t={t}"
++    keys = []
++    for r in range(8):
++        shard = (torch.roll(rows, shifts=r * 977, dims=1) * 0.05).to(torch.bfloat16).contiguous()
++        ref = row_topk_keys(shard, 16, r * width)
++        if not torch.equal(ref, draft_topk16_keys(shard, r * width)):
++            return "draft select"
++        keys.append(ref)
++    keys = torch.cat(keys, dim=-1).contiguous()
++    rids, rvals = merge_candidates(keys, 16, 0.1767766952966369, cap)
++    hids, hvals = draft_merge16(keys, 0.1767766952966369, cap)
++    if not (torch.equal(rids, hids) and torch.equal(rvals.view(torch.int32), hvals.view(torch.int32))):
++        return "draft merge"
++    return None
++
++
++def prepare() -> bool:
++    """Build and load the kernels once per process (call outside graph capture); False keeps the Triton paths."""
++    global _available
++    if _available is None:
++        reason = _unavailable_reason()
++        _available = reason is None
++        logger.info(
++            "[lm_head_select] HIP lm_head selection %s",
++            "on" if _available else f"off ({reason}); the Triton kernels stay in use",
++        )
++    return _available
++
++
++def enabled() -> bool:
++    return bool(_available)
++
++
++def covers(logits: torch.Tensor) -> bool:
++    return logits.dim() == 2 and logits.stride(-1) == 1 and logits.stride(0) == logits.shape[1] and logits.shape[1] <= MAX_WIDTH
++
++
++def shard_topk64_keys(
++    logits: torch.Tensor, col_offset: int, softcap: float, temps: torch.Tensor | None = None
++) -> torch.Tensor:
++    """[M, 66] int64: this rank's top-64 selection keys of the capped (and temperature-scaled) fp32 shard, then the
++    capped-value argmax key and a zero pad."""
++    m = logits.shape[0]
++    part = torch.empty((m, CHUNKS, 64), dtype=torch.int64, device=logits.device)
++    argpart = torch.empty((m, CHUNKS), dtype=torch.int64, device=logits.device)
++    out = torch.empty((m, 66), dtype=torch.int64, device=logits.device)
++    _module().select_verify(
++        logits, logits if temps is None else temps, part, argpart, out, col_offset, float(softcap or 0.0),
++        int(temps is not None),
++    )  # fmt: skip
++    return out
++
++
++def gathered_merge64(gathered: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """(values fp32 [M, 64], ids int64 [M, 64]) from the gathered [8, M, 66] payloads."""
++    m = gathered.shape[1]
++    vals = torch.empty((m, 64), dtype=torch.float32, device=gathered.device)
++    ids = torch.empty((m, 64), dtype=torch.int64, device=gathered.device)
++    _module().merge_verify(gathered, vals, ids)
++    return vals, ids
++
++
++def draft_topk16_keys(logits: torch.Tensor, col_offset: int) -> torch.Tensor:
++    """[M, 16] int64 row_topk_keys of a bf16 shard."""
++    m = logits.shape[0]
++    part = torch.empty((m, CHUNKS, 16), dtype=torch.int64, device=logits.device)
++    out = torch.empty((m, 16), dtype=torch.int64, device=logits.device)
++    _module().select_draft(logits, part, out, col_offset)
++    return out
++
++
++def draft_merge16(keys: torch.Tensor, multiplier: float, softcap) -> tuple[torch.Tensor, torch.Tensor]:
++    """(int64 ids, fp32 values) of merge_candidates over gathered [M, 8 x 16] keys."""
++    m = keys.shape[0]
++    ids = torch.empty((m, 16), dtype=torch.int64, device=keys.device)
++    vals = torch.empty((m, 16), dtype=torch.float32, device=keys.device)
++    cap = 1.0 if softcap is None else float(softcap)
++    # torch divides by a host scalar as a product with its fp32 reciprocal
++    inv_cap = float(torch.tensor(1.0, dtype=torch.float32) / torch.tensor(cap, dtype=torch.float32))
++    _module().merge_draft(
++        keys.contiguous(), ids, vals, float(multiplier), inv_cap, cap, int(float(multiplier) != 1.0),
++        int(softcap is not None),
++    )  # fmt: skip
++    return ids, vals
+diff --git a/sglang/srt/layers/logits_processor.py b/sglang/srt/layers/logits_processor.py
+index 1178651f..71a3b439 100644
+--- a/sglang/srt/layers/logits_processor.py
++++ b/sglang/srt/layers/logits_processor.py
+@@ -77,6 +77,7 @@ from sglang.srt.utils.common import (
+     use_intel_amx_backend,
+ )
+ 
++from sglang.kernels.ops.speculative import lm_head_select
+ from sglang.kernels.ops.speculative.sparse_verify_select import (
+     gathered_keys_merge,
+     scaled_shard_topk_keys,
+@@ -1147,17 +1148,34 @@ class LogitsProcessor(nn.Module):
+             # launch wins eagerly; under capture always two-launch (its
+             # buffers are per-call, graph-pool-safe like the torch front's;
+             # the one-shot's cached workspace must never be born captured)
+-            if not _proof_seen("sparse_select_k12"):  # one-time path-active line
+-                log_once("sparse_select_k12", "SPARSE-SELECT K1/K2 fused active: rows=%d k=%d", num_tokens, k)
+-            payload = scaled_shard_topk_keys(
+-                logits,
+-                col_offset,
+-                self.final_logit_softcapping or 0.0,
+-                k,
+-                temps=temps,
+-                oneshot=num_tokens <= 64
+-                and not torch.cuda.is_current_stream_capturing(),
++            # the HIP selection emits the same bytes (unique id-carrying keys); identical on every rank by hardware
++            hip_select = (
++                lm_head_select.enabled()
++                and group.world_size == 8
++                and lm_head_select.covers(logits)
+             )
++            if not _proof_seen("sparse_select_k12"):  # one-time path-active line
++                log_once(
++                    "sparse_select_k12",
++                    "SPARSE-SELECT %s active: rows=%d k=%d",
++                    "HIP lm_head_select" if hip_select else "K1/K2 fused",
++                    num_tokens,
++                    k,
++                )
++            if hip_select:
++                payload = lm_head_select.shard_topk64_keys(
++                    logits, col_offset, self.final_logit_softcapping or 0.0, temps
++                )
++            else:
++                payload = scaled_shard_topk_keys(
++                    logits,
++                    col_offset,
++                    self.final_logit_softcapping or 0.0,
++                    k,
++                    temps=temps,
++                    oneshot=num_tokens <= 64
++                    and not torch.cuda.is_current_stream_capturing(),
++                )
+             width = payload.shape[-1]
+             gathered = torch.empty(
+                 (group.world_size, num_tokens, width),
+@@ -1168,6 +1186,8 @@ class LogitsProcessor(nn.Module):
+                 gathered.view(torch.float32).view(-1, 2 * width),
+                 payload.view(torch.float32).view(num_tokens, 2 * width),
+             )
++            if hip_select:
++                return lm_head_select.gathered_merge64(gathered)
+             # one launch replaces topk+decode (52-64 -> 7 us); bitwise
+             return gathered_keys_merge(gathered, k)
+         local = self._deferred_topk_shard_keys(
+diff --git a/sglang/srt/models/dflash.py b/sglang/srt/models/dflash.py
+index 6891fb0f..2b17acd7 100644
+--- a/sglang/srt/models/dflash.py
++++ b/sglang/srt/models/dflash.py
+@@ -11,6 +11,7 @@ import torch
+ import torch.nn.functional as F
+ from torch import nn
+ 
++from sglang.kernels.ops.speculative import lm_head_select
+ from sglang.kernels.ops.speculative.dflash import (
+     merge_candidates,
+     row_topk,
+@@ -158,7 +159,26 @@ def candidate_topk_transformed(
+     logits = _candidate_logits(hidden, lm_head, use_quant_head=False)
+     if not logits.is_cuda or logits.dim() != 2 or logits.stride(1) != 1:
+         return None
+-    keys = row_topk_keys(logits, k, int(lm_head.shard_indices.org_vocab_start_index))
++    col_offset = int(lm_head.shard_indices.org_vocab_start_index)
++    # the HIP selection and merge emit the same bytes as the Triton pair (id-carrying keys, the torch transform)
++    if (
++        k == 16
++        and logits.dtype == torch.bfloat16
++        and get_parallel().tp_size == 8
++        and lm_head_select.enabled()
++        and lm_head_select.covers(logits)
++    ):
++        if not _proof_seen("lm_head_select_draft"):  # one-time path-active line
++            log_once(
++                "lm_head_select_draft",
++                "DFlash draft candidate head: HIP lm_head_select active, rows=%d",
++                logits.shape[0],
++            )
++        keys = lm_head_select.draft_topk16_keys(logits, col_offset)
++        return lm_head_select.draft_merge16(
++            tensor_model_parallel_all_gather(keys, dim=-1), multiplier, softcap
++        )
++    keys = row_topk_keys(logits, k, col_offset)
+     return merge_candidates(
+         tensor_model_parallel_all_gather(keys, dim=-1), k, multiplier, softcap
+     )
+diff --git a/sglang/srt/speculative/dflash_worker_v2.py b/sglang/srt/speculative/dflash_worker_v2.py
+index 2a6d2b08..6a3813d8 100644
+--- a/sglang/srt/speculative/dflash_worker_v2.py
++++ b/sglang/srt/speculative/dflash_worker_v2.py
+@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
+ import torch
+ import torch.distributed as dist
+ 
++from sglang.kernels.ops.speculative import lm_head_select
+ from sglang.kernels.ops.speculative.cache_locs import (
+     assign_extend_cache_locs_func,
+     compact_draft_lens,
+@@ -636,6 +637,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+         self._out_tokens_bufs: List[torch.Tensor] = []
+         self._new_seq_lens_bufs: List[torch.Tensor] = []
+         self._target_logits_processor = self._defer_target_verify_gather()
++        if self._muse_spark_rocm_paths:
++            # built and loaded here, before the draft graphs fold the candidate head in
++            lm_head_select.prepare()
+         self._sparse_topk: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+ 
+     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:

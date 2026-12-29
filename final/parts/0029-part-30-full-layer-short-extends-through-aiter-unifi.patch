@@ -1,0 +1,202 @@
+From 5bcefc8d0f114a129eac82cdc964c5fde125713c Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:23 +0000
+Subject: [PATCH 029/103] part 30: full-layer short extends through aiter
+ unified_attention_3d at BLOCK_M 32
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ops/attention/muse_extend_unified.py      | 151 +++++++++++++++++-
+ 1 file changed, 150 insertions(+), 1 deletion(-)
+
+diff --git a/sglang/kernels/ops/attention/muse_extend_unified.py b/sglang/kernels/ops/attention/muse_extend_unified.py
+index e5f849b5..8cf466f4 100644
+--- a/sglang/kernels/ops/attention/muse_extend_unified.py
++++ b/sglang/kernels/ops/attention/muse_extend_unified.py
+@@ -7,15 +7,30 @@ padding) compiled out and a 64-key tile: measured 1.35-1.45x over the tuned
+ aiter call on 16k-token SWA extends (CRN-paired, same run). Full (NoPE) layers
+ measured within noise of aiter here (x0.99-1.02), so they stay on
+ unified_attention. One program per (KV head, BLOCK_M/8 query tokens); no
+-split-KV partials.
++split-KV partials. Full-layer extends that unified_attention would run on its
++split-KV 3D kernel run that kernel here with wider q-blocks (_full_extend_3d).
+ """
+ 
++import math
++
+ import torch
+ import triton
+ import triton.language as tl
+ 
+ from sglang.kernels.triton_fast_launch import fast_launch
+ 
++try:
++    from aiter.ops.triton._triton_kernels.attention.unified_attention import (
++        kernel_unified_attention_3d,
++        reduce_segments,
++    )
++    from aiter.ops.triton.utils.device_info import get_num_sms
++
++    _unified_3d = fast_launch(kernel_unified_attention_3d)
++    _reduce_segments = fast_launch(reduce_segments)
++except ImportError:
++    _unified_3d = None
++
+ QL_HEADS = 16
+ HKV = 2
+ HD = 64
+@@ -28,6 +43,12 @@ _SWA_CONFIG = (128, 64, 4, 2, 2)
+ # Below this row count aiter's short-prefill branch is competitive; the
+ # vendored kernel won at every tested size down to 255 rows.
+ _MIN_ROWS_SWA = 128
++# Full-layer extends that aiter's unified_attention sends to its split-KV 3D
++# kernel run that kernel with 4 query tokens per program instead of 2, with the
++# stock segment count, tile, warps and 16x16 MFMA: per (row, segment) the same
++# tiles in the same order, so bitwise-equal to the stock call (half the KV
++# re-reads: 687 new x 62k cached 971 -> 578 us on MI350X).
++_FULL_3D_BLOCK_M = 32
+ 
+ 
+ @triton.jit
+@@ -206,6 +227,129 @@ def _muse_extend_kernel(
+     )
+ 
+ 
++def _full_extend_3d(
++    q, k, v, out, cu_seqlens_q, seqused_k, block_table, softmax_scale,
++    q_descale, k_descale, v_descale,
++) -> bool:
++    """Full-layer extend on aiter's 3D kernel at _FULL_3D_BLOCK_M; False where
++    unified_attention would pick its 2D kernel (or the shape is not Muse's)."""
++    num_tokens, num_query_heads, head_size = q.shape
++    if not (
++        _unified_3d is not None
++        and num_query_heads == QL_HEADS
++        and head_size == HD
++        and k.shape[1] == PAGE
++        and k.shape[2] == HKV
++        and k.dtype == v.dtype
++        and k.element_size() == 1
++    ):
++        return False
++    # unified_attention's choice (aiter attention/unified_attention.py: use_2d_kernel,
++    # select_3d_config on gfx950 at head size 64), from its 2-token q-blocks
++    max_seqlen_k = block_table.shape[1] * PAGE
++    num_seqs = seqused_k.numel()
++    if num_tokens == num_seqs:  # one token per request: the stock decode launch
++        return False
++    target_num_prgms = get_num_sms() * 4
++    num_2d_prgms = (num_tokens // 2 + num_seqs) * HKV
++    if max_seqlen_k <= 512 or num_2d_prgms > target_num_prgms:
++        return False
++    num_segments = math.ceil(target_num_prgms / num_2d_prgms)
++    num_segments = min(num_segments, min(128, math.ceil(max_seqlen_k / 64)))
++    num_segments = triton.next_power_of_2(max(num_segments, 1))
++    block_q = _FULL_3D_BLOCK_M // GQA
++    if num_segments > 1:
++        segm_output = torch.empty(
++            num_tokens, num_query_heads, num_segments, HD, dtype=torch.float32, device=q.device
++        )
++        segm_max = torch.empty(
++            num_tokens, num_query_heads, num_segments, dtype=torch.float32, device=q.device
++        )
++        segm_expsum = torch.empty_like(segm_max)
++    else:
++        segm_output = segm_max = segm_expsum = out
++    _unified_3d[(num_tokens // block_q + num_seqs, HKV, num_segments)](
++        segm_output_ptr=segm_output,
++        segm_max_ptr=segm_max,
++        segm_expsum_ptr=segm_expsum,
++        query_ptr=q,
++        key_cache_ptr=k,
++        value_cache_ptr=v,
++        sink_ptr=None,
++        block_tables_ptr=block_table,
++        seq_lens_ptr=seqused_k,
++        alibi_slopes_ptr=None,
++        qq_bias_ptr=None,
++        scale=softmax_scale,
++        q_descale_ptr=q_descale,
++        k_descale_ptr=k_descale,
++        v_descale_ptr=v_descale,
++        out_scale_ptr=None,
++        softcap=0.0,
++        num_query_heads=num_query_heads,
++        num_queries_per_kv=GQA,
++        block_table_stride=block_table.stride(0),
++        query_stride_0=q.stride(0),
++        query_stride_1=q.stride(1),
++        qq_bias_stride_0=0,
++        BLOCK_SIZE=PAGE,
++        HEAD_SIZE=HD,
++        HEAD_SIZE_PADDED=HD,
++        USE_ALIBI_SLOPES=False,
++        USE_QQ_BIAS=False,
++        USE_SOFTCAP=False,
++        USE_SINKS=False,
++        SLIDING_WINDOW=0,
++        stride_k_cache_0=k.stride(0),
++        stride_k_cache_1=k.stride(1),
++        stride_k_cache_2=k.stride(2),
++        stride_k_cache_3=k.stride(3),
++        stride_v_cache_0=v.stride(0),
++        stride_v_cache_1=v.stride(1),
++        stride_v_cache_2=v.stride(2),
++        stride_v_cache_3=v.stride(3),
++        query_start_len_ptr=cu_seqlens_q,
++        BLOCK_Q=block_q,
++        num_seqs=num_seqs,
++        BLOCK_M=_FULL_3D_BLOCK_M,
++        ALL_DECODE=False,
++        SHUFFLED_KV_CACHE=False,
++        K_WIDTH=16,
++        IS_Q_FP8=q.dtype != torch.bfloat16,
++        IS_KV_FP8=True,
++        TILE_SIZE=64,
++        NUM_SEGMENTS_PER_SEQ=num_segments,
++        num_warps=2,
++        waves_per_eu=2,
++        num_stages=2,
++        matrix_instr_nonkdim=16,
++    )
++    if num_segments > 1:
++        _reduce_segments[(num_tokens, num_query_heads)](
++            output_ptr=out,
++            segm_output_ptr=segm_output,
++            segm_max_ptr=segm_max,
++            segm_expsum_ptr=segm_expsum,
++            seq_lens_ptr=seqused_k,
++            num_seqs=num_seqs,
++            num_query_heads=num_query_heads,
++            out_scale_ptr=None,
++            output_stride_0=out.stride(0),
++            output_stride_1=out.stride(1),
++            block_table_stride=block_table.stride(0),
++            HEAD_SIZE=HD,
++            HEAD_SIZE_PADDED=HD,
++            query_start_len_ptr=cu_seqlens_q,
++            BLOCK_Q=block_q,
++            TILE_SIZE=64,
++            NUM_SEGMENTS_PER_SEQ=num_segments,
++            num_warps=1 if num_segments <= 2 else 2,
++            waves_per_eu=2,
++            num_stages=1,
++        )
++    return True
++
++
+ def muse_extend_attention(
+     q, k, v, out, cu_seqlens_q, seqused_k, block_table, softmax_scale,
+     window_size, q_descale, k_descale, v_descale,
+@@ -213,6 +357,11 @@ def muse_extend_attention(
+     """Muse Spark extend/prefill attention; False leaves the call to
+     unified_attention (wrong shape, or too few rows to beat its short branch)."""
+     num_tokens, num_query_heads, head_size = q.shape
++    if window_size == (-1, -1):
++        return _full_extend_3d(
++            q, k, v, out, cu_seqlens_q, seqused_k, block_table, softmax_scale,
++            q_descale, k_descale, v_descale,
++        )
+     sliding_window = 1 + window_size[0]
+     if not (sliding_window == 2047 and window_size[1] == 0):
+         return False

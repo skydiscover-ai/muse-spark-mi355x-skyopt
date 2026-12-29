@@ -1,0 +1,1786 @@
+From 28e758bb7a0c3abd342f71cf8da556c16d54e084 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 31 Oct 2026 18:03:36 +0000
+Subject: [PATCH 001/103] part 01: launch / serving glue, proof-line logging,
+ Triton fast launch, scheduler / tokenizer / warmup
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .gitignore                                    |   3 +
+ .../kernels/ops/attention/extend_attention.py |   2 +
+ .../ops/attention/qk_norm_rope_cache.py       |   4 +
+ sglang/kernels/ops/gemm/router_gemm_fp32.py   |   3 +
+ sglang/kernels/ops/moe/__init__.py            |   5 -
+ sglang/kernels/ops/moe/router_pooler_topk.py  |   3 +
+ .../ops/quantization/mxfp4_quant_rows.py      |   3 +
+ sglang/kernels/triton_fast_launch.py          | 190 +++++++++++++++
+ sglang/srt/distributed/parallel_state.py      |   2 +
+ sglang/srt/entrypoints/http_server.py         |   2 +
+ .../openai/parallel_prompt_encode.py          |   4 +
+ sglang/srt/entrypoints/openai/serving_chat.py |  18 +-
+ sglang/srt/entrypoints/warmup.py              |  73 +++++-
+ sglang/srt/environ.py                         |   2 +
+ sglang/srt/layers/attention/aiter_backend.py  |   3 +
+ sglang/srt/layers/aux_hidden_states.py        |  26 ++-
+ .../scheduler_components/request_receiver.py  |  30 ++-
+ sglang/srt/managers/tokenizer_manager.py      |  27 ++-
+ sglang/srt/models/dflash.py                   |   2 +
+ .../fused_muse_spark_routing.py               |   4 +
+ sglang/srt/rocm_muse_spark/fused_norm_gate.py |   3 +
+ .../rocm_muse_spark/fused_norm_residual.py    |   3 +
+ sglang/srt/rocm_muse_spark/model.py           |   4 +-
+ sglang/srt/rocm_muse_spark/muse_moe_triton.py |   5 +
+ sglang/srt/rocm_muse_spark/muse_qk_norm.py    |   3 +
+ sglang/srt/speculative/dflash_worker_v2.py    |   2 +
+ sglang/srt/utils/active_log.py                |  39 ++++
+ .../ops/muse_spark/test_triton_fast_launch.py | 172 ++++++++++++++
+ .../scheduler/test_extend_shape_warmup.py     |  69 ++++++
+ .../test_no_token_admission_stops_pass.py     | 220 ++++++++++++++++++
+ .../scheduler/test_request_broadcast_shm.py   | 113 +++++++++
+ .../scheduler/test_scheduler_env_inherit.py   |  72 ++++++
+ .../tokenizer/test_parallel_prompt_encode.py  |  75 ++++++
+ .../tokenizer/test_tokenizer_env_defaults.py  |  58 +++++
+ 34 files changed, 1219 insertions(+), 25 deletions(-)
+ create mode 100644 .gitignore
+ create mode 100644 sglang/kernels/triton_fast_launch.py
+ create mode 100644 sglang/srt/utils/active_log.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_triton_fast_launch.py
+ create mode 100644 test/registered/scheduler/test_extend_shape_warmup.py
+ create mode 100644 test/registered/scheduler/test_no_token_admission_stops_pass.py
+ create mode 100644 test/registered/scheduler/test_request_broadcast_shm.py
+ create mode 100644 test/registered/scheduler/test_scheduler_env_inherit.py
+ create mode 100644 test/registered/tokenizer/test_parallel_prompt_encode.py
+ create mode 100644 test/registered/tokenizer/test_tokenizer_env_defaults.py
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 00000000..1815ce00
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,3 @@
++# Python bytecode is never tracked
++__pycache__/
++*.py[cod]
+diff --git a/sglang/kernels/ops/attention/extend_attention.py b/sglang/kernels/ops/attention/extend_attention.py
+index caaff78a..a6367c98 100644
+--- a/sglang/kernels/ops/attention/extend_attention.py
++++ b/sglang/kernels/ops/attention/extend_attention.py
+@@ -39,6 +39,8 @@ _is_hip = is_hip()
+ _is_gfx95 = _is_hip and is_gfx95_supported()
+ _is_gfx1250 = _is_hip and is_gfx1250_supported()
+ 
++from sglang.srt.utils.active_log import log_once, seen as _proof_seen
++
+ logger = logging.getLogger(__name__)
+ 
+ # DFlash draft blocks (Muse Spark DFlash2 at TP8) on gfx950 take the split-KV kernel.
+diff --git a/sglang/kernels/ops/attention/qk_norm_rope_cache.py b/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+index fd13a5dd..a9ceaae9 100644
+--- a/sglang/kernels/ops/attention/qk_norm_rope_cache.py
++++ b/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+@@ -14,6 +14,8 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.triton_fast_launch import fast_launch
++
+ from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials
+ 
+ 
+@@ -53,6 +55,7 @@ def _norm_rope(
+     return value.to(tl.bfloat16)
+ 
+ 
++@fast_launch
+ @triton.jit
+ def _muse_qk_rope_cache(
+     Q,
+@@ -118,6 +121,7 @@ def _project_slice(
+     return tl.sum(partial, axis=0).to(tl.bfloat16)
+ 
+ 
++@fast_launch
+ @triton.jit
+ def _qkv_epilogue(
+     P,
+diff --git a/sglang/kernels/ops/gemm/router_gemm_fp32.py b/sglang/kernels/ops/gemm/router_gemm_fp32.py
+index 2672e012..94b5c9b9 100644
+--- a/sglang/kernels/ops/gemm/router_gemm_fp32.py
++++ b/sglang/kernels/ops/gemm/router_gemm_fp32.py
+@@ -24,6 +24,8 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.triton_fast_launch import fast_launch
++
+ from sglang.srt.utils import get_device_name, log_info_on_rank0
+ 
+ logger = logging.getLogger(__name__)
+@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
+ ROUTER_GEMV_MAX_M = 64
+ 
+ 
++@fast_launch
+ @triton.jit
+ def _router_partial_kernel(
+     X,
+diff --git a/sglang/kernels/ops/moe/__init__.py b/sglang/kernels/ops/moe/__init__.py
+index 70559f62..985e5e1b 100644
+--- a/sglang/kernels/ops/moe/__init__.py
++++ b/sglang/kernels/ops/moe/__init__.py
+@@ -314,11 +314,6 @@ _MUSE_SPARK_GFX950_KERNELS = [
+         "router_pooler_topk",
+         "FP32 router + BF16 pooler + sigmoid top-8 / RMSNorm epilogue",
+     ),
+-    (
+-        "router_pooler_topk",
+-        "joint_router_pooler_topk",
+-        "packed router/pooler split-K GEMM + top-8 / RMSNorm epilogue",
+-    ),
+     (
+         "mxfp4_compact_a4_moe",
+         "compact_a4_experts",
+diff --git a/sglang/kernels/ops/moe/router_pooler_topk.py b/sglang/kernels/ops/moe/router_pooler_topk.py
+index ff9c7c12..601d4a75 100644
+--- a/sglang/kernels/ops/moe/router_pooler_topk.py
++++ b/sglang/kernels/ops/moe/router_pooler_topk.py
+@@ -18,6 +18,8 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.triton_fast_launch import fast_launch
++
+ from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials
+ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+     tiled_gemm,
+@@ -69,6 +71,7 @@ def _reduce_route(
+     tl.store(IDS + m * 8 + ks, selected_ids)
+ 
+ 
++@fast_launch
+ @triton.jit
+ def _route_preproject_epilogue(
+     RP,
+diff --git a/sglang/kernels/ops/quantization/mxfp4_quant_rows.py b/sglang/kernels/ops/quantization/mxfp4_quant_rows.py
+index 4b16773f..e3c01ef3 100644
+--- a/sglang/kernels/ops/quantization/mxfp4_quant_rows.py
++++ b/sglang/kernels/ops/quantization/mxfp4_quant_rows.py
+@@ -9,7 +9,10 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.triton_fast_launch import fast_launch
+ 
++
++@fast_launch
+ @triton.jit(do_not_specialize=["M", "scaleM_pad"])
+ def _mxfp4_quant_rows(
+     x_ptr,
+diff --git a/sglang/kernels/triton_fast_launch.py b/sglang/kernels/triton_fast_launch.py
+new file mode 100644
+index 00000000..dd3ca2e3
+--- /dev/null
++++ b/sglang/kernels/triton_fast_launch.py
+@@ -0,0 +1,190 @@
++"""A host fast path for launching ``@triton.jit`` kernels on hot eager paths.
++
++``JITFunction.run`` (triton/runtime/jit.py, Triton 3.7) re-derives the kernel's specialization on every call
++through the generated binder (``create_function_from_signature``, jit.py:392-453): ``native_specialize_impl`` per
++argument, which on the HIP backend calls back into Python for every tensor
++(``HIPBackend.supports_native_tensor_specialization = False``, backends/amd/compiler.py:118). For the small per-layer
++kernels of a prefill pass that is ~8 us of ~17 us host time per launch on MI3xx hosts.
++
++``fast_launch(kernel)`` wraps a JITFunction so that ``kernel[grid](*args, **kwargs)`` keeps its meaning but looks
++the compiled kernel up by a cheap key and launches it through Triton's public compiled-kernel launch,
++``CompiledKernel[grid](*args, stream=...)`` (the same launcher ``JITFunction.run`` ends with). The key holds every
++input a Triton 3.7 specialization rule reads, so two calls with equal keys get the same CompiledKernel from Triton's
++own dispatch:
++
++* tensors: dtype, ``data_ptr() % 16 == 0`` (``BaseBackend.get_tensor_specialization``, backends/compiler.py:89-92)
++  and ``untyped_storage().size() <= INT32_MAX`` (the ``"S"`` buffer-ops attribute,
++  ``HIPBackend.get_tensor_specialization`` / ``is_within_2gb``, backends/amd/compiler.py:213-218, 191-205);
++* ints: ``== 1``, ``% 16 == 0`` (``get_int_specialization``, backends/compiler.py:83-87) and the i32 / i64 / u64
++  range the type is mangled by; bools and ``None`` by value; floats by type (not specialized, jit.py:411-416);
++* constexpr values, the launch options (num_warps, ...), ``debug`` / ``instrumentation_mode`` (jit.py:721-722),
++  ``knobs.amd.use_buffer_ops`` and the device (jit.py:725-732).
++
++Launch hooks: the public launch hands ``knobs.runtime.launch_enter_hook`` / ``launch_exit_hook`` and the launch
++metadata to the launcher exactly as ``JITFunction.run`` does, so registered hooks (profilers) see fast launches too.
++The version gate below is public (``triton.__version__``): it pins the specialization rules the key mirrors, not an
++internal call.
++
++The key is a superset of the specialization (it may split a Triton cache entry, never merge two), so the first call
++for every key goes through ``JITFunction.run`` - which compiles or finds the kernel and launches it - and its return
++value is what later calls with the same key reuse. Arguments the key does not model (anything but tensors, ints,
++floats, bools, None and hashable constexprs), pre-run hooks or stage-inspection hooks always take the plain
++``JITFunction.run`` path, as does any Triton version other than the one these rules were read from.
++"""
++
++from __future__ import annotations
++
++import functools
++import inspect
++from typing import Any, Dict, Optional, Tuple
++
++import torch
++import triton
++
++_I32_MAX = 2**31 - 1
++_I64_MIN, _I64_MAX = -(2**63), 2**63 - 1
++_EMPTY = inspect.Parameter.empty
++
++
++def fast_launch_supported() -> bool:
++    """The specialization rules above were read from Triton 3.7 on the HIP backend."""
++    if not triton.__version__.startswith("3.7"):
++        return False
++    try:
++        from triton.runtime.driver import driver
++
++        return driver.active.get_current_target().backend == "hip"
++    except Exception:  # no device / driver: keep the plain path
++        return False
++
++
++def _int_class(v: int) -> int:
++    if -(2**31) <= v <= _I32_MAX:
++        return 0
++    if _I64_MIN <= v <= _I64_MAX:
++        return 1
++    return 2
++
++
++class FastLaunchKernel:
++    """``kernel[grid](*args, **kwargs)`` with a cached-specialization launch (see the module docstring)."""
++
++    def __init__(self, fn):
++        from triton import knobs
++        from triton.runtime.driver import driver
++
++        self.fn = fn
++        self._runtime = knobs.runtime
++        self._compilation = knobs.compilation
++        self._amd = knobs.amd
++        self._active = driver.active
++        params = fn.params
++        self._names = tuple(p.name for p in params)
++        self._index = {n: i for i, n in enumerate(self._names)}
++        self._constexpr = tuple(p.is_constexpr for p in params)
++        self._defaults = tuple(p.default if p.has_default else _EMPTY for p in params)
++        self._cache: Dict[Tuple, Any] = {}
++        self.hits = 0  # fast launches (tests / proof)
++        self._proof = f"Triton fast launch {fn.fn.__name__}"
++        functools.update_wrapper(self, fn.fn)
++
++    def __getattr__(self, name):  # warmup, run, cache, ... stay the JITFunction's
++        return getattr(self.fn, name)
++
++    def __getitem__(self, grid):
++        return functools.partial(self._launch, grid)
++
++    def _plain_only(self) -> bool:
++        """A stage-inspection hook or pre-run hooks: Triton's own path only (launch hooks run on the public launch)."""
++        return self._runtime.add_stages_inspection_hook is not None or bool(self.fn.pre_run_hooks)
++
++    def _launch(self, grid, *args, **kwargs):
++        fn = self.fn
++        if self._plain_only():
++            return fn[grid](*args, **kwargs)
++        # bind: positional args, then keyword args by name, then defaults; anything else is a launch option
++        names = self._names
++        n = len(names)
++        if len(args) > n:
++            return fn[grid](*args, **kwargs)
++        values = list(args)
++        if len(values) < n:
++            values.extend([_EMPTY] * (n - len(values)))
++        options = None
++        for k, v in kwargs.items():
++            i = self._index.get(k)
++            if i is None:
++                if options is None:
++                    options = {}
++                options[k] = v
++            elif values[i] is not _EMPTY:
++                return fn[grid](*args, **kwargs)
++            else:
++                values[i] = v
++        defaults, constexpr = self._defaults, self._constexpr
++        active = self._active
++        device = active.get_current_device()
++        key = [device, fn.debug, self._runtime.debug, self._compilation.instrumentation_mode, self._amd.use_buffer_ops]
++        append = key.append
++        for i in range(n):
++            v = values[i]
++            if v is _EMPTY:
++                v = defaults[i]
++                if v is _EMPTY:
++                    return fn[grid](*args, **kwargs)
++                values[i] = v
++            if constexpr[i]:
++                append(("c", v))
++            elif isinstance(v, torch.Tensor):
++                append((v.dtype, (v.data_ptr() & 15) == 0, v.untyped_storage().size() <= _I32_MAX))
++            elif type(v) is int:
++                append((v == 1, (v & 15) == 0, _int_class(v)))
++            elif type(v) is float:
++                append("f")
++            elif type(v) is bool or v is None:
++                append(("v", v))
++            else:
++                return fn[grid](*args, **kwargs)
++        if options:
++            append(tuple(sorted(options.items())))
++        key = tuple(key)
++        try:
++            kernel = self._cache.get(key)
++        except TypeError:  # an unhashable constexpr / option value
++            return fn[grid](*args, **kwargs)
++        if kernel is None:
++            kernel = fn[grid](*args, **kwargs)
++            if kernel is not None:
++                self._cache[key] = kernel
++            return kernel
++        if callable(grid):
++            grid = grid(dict(zip(names, values)))
++        g0 = grid[0]
++        g1 = grid[1] if len(grid) > 1 else 1
++        g2 = grid[2] if len(grid) > 2 else 1
++        kernel[(g0, g1, g2)](*values, stream=active.get_current_stream(device))
++        self.hits += 1
++        if self.hits == 1:
++            _log_active(self._proof, g0)
++        return kernel
++
++
++def _log_active(path: str, width: int) -> None:
++    """One-time path-active line per kernel (sglang.srt.utils.active_log), at its first fast launch."""
++    global _LOG_ACTIVE
++    if _LOG_ACTIVE is None:
++        try:
++            from sglang.srt.utils.active_log import log_active as _LOG_ACTIVE
++        except ImportError:
++            _LOG_ACTIVE = lambda path, width: None  # noqa: E731
++    _LOG_ACTIVE(path, width)
++
++
++_LOG_ACTIVE = None
++
++
++def fast_launch(fn):
++    """Wrap a ``@triton.jit`` kernel with the launch fast path where supported; the kernel itself otherwise."""
++    if not fast_launch_supported() or not isinstance(fn, triton.runtime.jit.JITFunction):
++        return fn
++    return FastLaunchKernel(fn)
+diff --git a/sglang/srt/distributed/parallel_state.py b/sglang/srt/distributed/parallel_state.py
+index 4524b21c..6853b779 100644
+--- a/sglang/srt/distributed/parallel_state.py
++++ b/sglang/srt/distributed/parallel_state.py
+@@ -2321,6 +2321,8 @@ def graph_capture(stream=None):
+             yield context
+ 
+ 
++from sglang.srt.utils.active_log import log_once, seen as _proof_seen
++
+ logger = logging.getLogger(__name__)
+ 
+ _ENABLE_CUSTOM_ALL_REDUCE = True
+diff --git a/sglang/srt/entrypoints/http_server.py b/sglang/srt/entrypoints/http_server.py
+index 5bb8ca42..51765381 100644
+--- a/sglang/srt/entrypoints/http_server.py
++++ b/sglang/srt/entrypoints/http_server.py
+@@ -518,6 +518,7 @@ from sglang.srt.runtime_context import (
+     get_model,
+     get_observability,
+     get_parallel,
++    get_schedule,
+     get_serving,
+     publish,
+ )
+@@ -2287,6 +2288,7 @@ async def _send_disaggregation_warmup_requests(
+         )
+ 
+ 
++
+ def _execute_server_warmup(server_args: ServerArgs):
+     headers = {}
+     url = server_args.url()
+diff --git a/sglang/srt/entrypoints/openai/parallel_prompt_encode.py b/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
+index eddfc4fc..4f0e4ef0 100644
+--- a/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
++++ b/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
+@@ -277,6 +277,10 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
+ 
+     check = _parallel_ok is None
+     if check:
++        # Spin the rayon pool up first: a cold pool's spawn time lands in the
++        # wall clock below and misreads a healthy pool as serial, permanently
++        # disabling the parallel path for this process.
++        backend.encode_batch(["warm"] * 8, add_special_tokens=False)
+         w0, c0 = time.perf_counter(), time.process_time()
+     encodings = backend.encode_batch(chunks, add_special_tokens=False)
+     if check:
+diff --git a/sglang/srt/entrypoints/openai/serving_chat.py b/sglang/srt/entrypoints/openai/serving_chat.py
+index ec56b6f7..f1778cf3 100644
+--- a/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1169,7 +1169,12 @@ class OpenAIServingChat(OpenAIServingBase):
+             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
+             and not prefers_prompt_ids
+         ):
+-            return "text", processed_messages.prompt
++            prompt = processed_messages.prompt
++            if not prompt and isinstance(processed_messages.prompt_ids, list):
++                prompt = self.tokenizer_manager.tokenizer.decode(
++                    processed_messages.prompt_ids
++                )
++            return "text", prompt
+         if isinstance(processed_messages.prompt_ids, str):
+             return "text", processed_messages.prompt_ids
+         return "input_ids", processed_messages.prompt_ids
+@@ -1738,13 +1743,18 @@ class OpenAIServingChat(OpenAIServingBase):
+                 if self._tokenizer_auto_adds_specials
+                 else {}
+             )
++            # Only a request with media needs the rendered text up front; a
++            # text-only one sends its ids, or decodes them in _engine_prompt.
++            needs_prompt_text = is_multimodal and bool(
++                image_data or video_data or audio_data
++            )
+             try:
+                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                     openai_compatible_messages,
+                     tools=tools,
+                     template_kwargs=extra_template_kwargs,
+                     encode_kwargs=encode_kwargs,
+-                    use_cache=is_multimodal,
++                    use_cache=needs_prompt_text,
+                 )
+             except Exception:
+                 # If the first attempt fails, try with flat function-only format.
+@@ -1760,7 +1770,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                         tools=tools,
+                         template_kwargs=extra_template_kwargs,
+                         encode_kwargs=encode_kwargs,
+-                        use_cache=is_multimodal,
++                        use_cache=needs_prompt_text,
+                     )
+                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
+                     # Template errors (e.g., from raise_exception in Jinja templates)
+@@ -1776,7 +1786,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                 # The cached decode corresponds to prompt_ids before the prefix.
+                 decoded_prompt = None
+ 
+-            if is_multimodal:
++            if needs_prompt_text:
+                 prompt = (
+                     decoded_prompt
+                     if decoded_prompt is not None
+diff --git a/sglang/srt/entrypoints/warmup.py b/sglang/srt/entrypoints/warmup.py
+index 2608621f..1ac6e3b8 100644
+--- a/sglang/srt/entrypoints/warmup.py
++++ b/sglang/srt/entrypoints/warmup.py
+@@ -1,7 +1,9 @@
+ from __future__ import annotations
+ 
+ import logging
+-from typing import TYPE_CHECKING, List
++import random
++import time
++from typing import TYPE_CHECKING, List, Tuple
+ 
+ import numpy as np
+ import tqdm
+@@ -159,3 +161,72 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
+             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
+ 
+         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
++
++
++def extend_shape_batches(chunk: int) -> List[Tuple[int, List[int], int]]:
++    """(shared prefix length, suffix lengths, max_new_tokens) per batch of
++    the extend_shapes warmup.
++
++    Eager (non-graph) Triton kernels specialize on integer arguments (== 1,
++    divisible by 16) and pick power-of-two constexprs and launch configs from
++    row counts, sequence counts and context lengths, so their first use at a
++    new shape class compiles on the spot. In tensor/expert parallel serving
++    one rank compiling while its peers wait in a collective stalls every rank.
++    These batches visit the shape classes a serving run reaches:
++    single-sequence extends of 1..8 tokens (small-batch MoE alignment), odd /
++    multiple-of-16 lengths across the row-count buckets, a full chunk and
++    chunked prompts that resume on a cached prefix, multi-sequence batches
++    (sequence counts odd and multiple-of-16) of fresh prompts and of short
++    suffixes on a shared cached prefix whose page count is or is not a
++    multiple of 16, and long-context decodes; every multi-sequence batch then
++    decodes, so the decode / verify steps walk the batch size down.
++    """
++    singles = [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17, 33, 100, 255, 256, 1000, 1024]
++    singles += [1025, 4095, 4096, 8191, 8192, 8193, chunk - 1, chunk, chunk + 1]
++    singles += [chunk + chunk // 4 + 7]
++    batches = [(0, [n], 2) for n in singles]
++    for j, k in enumerate((2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 48, 64)):
++        batches.append((0, [64 + 13 * i for i in range(k)], 24))
++        prefix = 1024 if j % 2 else 1500
++        batches.append((prefix, [40 + 7 * i for i in range(k)], 24))
++    batches.append((0, [6000 + 101 * i for i in range(4)], 32))
++    batches.append((0, [3000 + 37 * i for i in range(16)], 32))
++    batches.append((0, [chunk] + [48 + i for i in range(16)], 24))
++    return batches
++
++
++@warmup("extend_shapes")
++async def extend_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
++    """Compile the extend-path kernels (see extend_shape_batches) before the server
++    starts serving: --warmups=extend_shapes."""
++    chunk = tokenizer_manager.server_args.chunked_prefill_size
++    if chunk is None or chunk <= 0:
++        chunk = 8192
++    context_len = tokenizer_manager.model_config.context_len
++    # Distinct random ids keep the prompts out of the prefix cache except where a
++    # batch shares a prefix on purpose.
++    rng = random.Random(0)
++
++    def ids(n):
++        return [rng.randrange(1000, 30000) for _ in range(n)]
++
++    async def generate(input_ids, max_new):
++        req = GenerateReqInput(
++            input_ids=input_ids,
++            sampling_params={"temperature": 0, "max_new_tokens": max_new, "ignore_eos": True},
++        )
++        if disaggregation_mode != "null":
++            req.bootstrap_room = 0
++            req.bootstrap_host = FAKE_BOOTSTRAP_HOST
++        async for _ in tokenizer_manager.generate_request(req, None):
++            pass
++
++    tic = time.perf_counter()
++    batches = extend_shape_batches(chunk)
++    for prefix_len, lengths, max_new in batches:
++        prefix = ids(prefix_len)
++        if prefix:
++            await generate([prefix], 1)  # cache the shared prefix first
++        room = context_len - max_new - prefix_len
++        await generate([prefix + ids(min(n, room)) for n in lengths], max_new)
++    logger.info("Extend-shape warmup: %d batches in %.1f s", len(batches), time.perf_counter() - tic)
+diff --git a/sglang/srt/environ.py b/sglang/srt/environ.py
+index 295ab85c..2f0aed79 100644
+--- a/sglang/srt/environ.py
++++ b/sglang/srt/environ.py
+@@ -322,6 +322,8 @@ class Envs:
+     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
+     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
+     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)
++    # After the warmup request, run extend batches across the shape classes a
++    # serving run reaches, so eager Triton kernels compile before /health is up.
+     SGLANG_EXTERNAL_MODEL_PACKAGE = EnvStr("")
+     SGLANG_EXTERNAL_MM_MODEL_ARCH = EnvStr("")
+     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE = EnvStr("")
+diff --git a/sglang/srt/layers/attention/aiter_backend.py b/sglang/srt/layers/attention/aiter_backend.py
+index 82650cef..3600440a 100755
+--- a/sglang/srt/layers/attention/aiter_backend.py
++++ b/sglang/srt/layers/attention/aiter_backend.py
+@@ -118,8 +118,11 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+ from sglang.srt.utils import get_bool_env_var
+ 
++from sglang.srt.utils.active_log import log_once, seen as _proof_seen
++
+ logger = logging.getLogger(__name__)
+ 
++
+ # Use aiter mla persist design for fp8-kv cache
+ _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
+ 
+diff --git a/sglang/srt/layers/aux_hidden_states.py b/sglang/srt/layers/aux_hidden_states.py
+index f429f100..690d743f 100644
+--- a/sglang/srt/layers/aux_hidden_states.py
++++ b/sglang/srt/layers/aux_hidden_states.py
+@@ -37,29 +37,43 @@ class AuxHiddenStatePacker:
+     carries one, so every graph size aliases it instead of pinning its own.
+     """
+ 
+-    def __init__(self, num_captures: int, out: Optional[torch.Tensor] = None) -> None:
++    def __init__(
++        self,
++        num_captures: int,
++        out: Optional[torch.Tensor] = None,
++        dtype: Optional[torch.dtype] = None,
++    ) -> None:
++        """``dtype``: store captures in this dtype (``copy_`` casts each one on the
++        way in, exactly as ``.to(dtype)`` would); default: the captures' own."""
+         self._num_captures = int(num_captures)
+         self._buffer = out
++        self._dtype = dtype
+         self._feature_size: Optional[int] = None
+         self._idx = 0
+ 
+     @classmethod
+     def for_batch(
+-        cls, forward_batch: ForwardBatch, num_captures: int
++        cls,
++        forward_batch: ForwardBatch,
++        num_captures: int,
++        dtype: Optional[torch.dtype] = None,
+     ) -> AuxHiddenStatePacker:
+-        return cls(num_captures, out=forward_batch.aux_hidden_states_buffer)
++        return cls(
++            num_captures, out=forward_batch.aux_hidden_states_buffer, dtype=dtype
++        )
+ 
+     def append(self, hidden: torch.Tensor) -> None:
+         feature_size = int(hidden.shape[-1])
+         if self._feature_size is None:
+             self._feature_size = feature_size
+             shape = (*hidden.shape[:-1], feature_size * self._num_captures)
++            dtype = self._dtype or hidden.dtype
+             if self._buffer is None:
+-                self._buffer = hidden.new_empty(shape)
+-            elif self._buffer.shape != shape or self._buffer.dtype != hidden.dtype:
++                self._buffer = hidden.new_empty(shape, dtype=dtype)
++            elif self._buffer.shape != shape or self._buffer.dtype != dtype:
+                 raise ValueError(
+                     f"aux hidden output buffer is {tuple(self._buffer.shape)} "
+-                    f"{self._buffer.dtype}, captures need {shape} {hidden.dtype}"
++                    f"{self._buffer.dtype}, captures need {shape} {dtype}"
+                 )
+         start = self._idx * self._feature_size
+         self._buffer[..., start : start + self._feature_size].copy_(hidden)
+diff --git a/sglang/srt/managers/scheduler_components/request_receiver.py b/sglang/srt/managers/scheduler_components/request_receiver.py
+index cb2b76cb..eb4f7a24 100644
+--- a/sglang/srt/managers/scheduler_components/request_receiver.py
++++ b/sglang/srt/managers/scheduler_components/request_receiver.py
+@@ -54,6 +54,7 @@ if TYPE_CHECKING:
+     )
+ 
+ logger = logging.getLogger(__name__)
++_mq_request_broadcast_logged: list = []
+ 
+ 
+ @dataclass(kw_only=True, slots=True, frozen=True)
+@@ -203,12 +204,29 @@ class SchedulerRequestReceiver:
+                 recv_reqs = [*recv_reqs, *local_reqs]
+             if get_parallel().tp_size != 1:
+                 tp_group = get_parallel().tp_group
+-                recv_reqs = broadcast_pyobj(
+-                    recv_reqs,
+-                    tp_group.rank,
+-                    tp_group.cpu_group,
+-                    src=tp_group.ranks[0],
+-                )
++                mq = getattr(tp_group, "mq_broadcaster", None)
++                if (
++                    mq is not None
++                    and get_parallel().pp_size == 1
++                    and getattr(mq, "n_remote_reader", 0) == 0
++                ):
++                    # The TP group's shared-memory queue (SGLANG_USE_MESSAGE_QUEUE_BROADCASTER,
++                    # default on): a few us per step instead of a gloo size broadcast
++                    # (~75 us empty, ~140 us with a request, 8 ranks on one host).
++                    if not _mq_request_broadcast_logged:
++                        _mq_request_broadcast_logged.append(True)
++                        logger.info(
++                            "request broadcast via the TP shared-memory "
++                            "MessageQueue ACTIVE (gloo broadcast_pyobj fallback off)"
++                        )
++                    recv_reqs = tp_group.broadcast_object(recv_reqs, src=0)
++                else:
++                    recv_reqs = broadcast_pyobj(
++                        recv_reqs,
++                        tp_group.rank,
++                        tp_group.cpu_group,
++                        src=tp_group.ranks[0],
++                    )
+         return recv_reqs
+ 
+     def unwrap_pickle_wrapper(self, recv_reqs: Optional[List]) -> None:
+diff --git a/sglang/srt/managers/tokenizer_manager.py b/sglang/srt/managers/tokenizer_manager.py
+index f8a2161c..35d1419e 100644
+--- a/sglang/srt/managers/tokenizer_manager.py
++++ b/sglang/srt/managers/tokenizer_manager.py
+@@ -208,6 +208,31 @@ _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _apply_mm_tokenizer_env_defaults() -> None:
++    """Tokenizer env defaults for the multimodal-processor path, applied
++    before the first encode spawns the tokenizers rayon pool. setdefault
++    keeps any explicit operator setting.
++
++    TOKENIZERS_PARALLELISM stays on: chat prompts here run to ~300k tokens
++    and parallel_prompt_encode needs the pool (serial encode costs ~0.4 s
++    per request). The mm executors are created before the first encode, so
++    no fork follows a pool use in this process.
++
++    RAYON_NUM_THREADS is derived from the CPU count (one rayon thread per
++    8 CPUs the process may use, floor 1): with several tokenizer workers,
++    default full-width pools (one thread per core each) oversubscribe the
++    host during tokenize-heavy warmup, and a width sweep on a 256-CPU host
++    found 32 threads keep ~96% of the parallel encode speedup (1.37 MB
++    chat prompt: serial 0.223 s, 32 threads 0.028 s, full width 0.026 s).
++    """
++    os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
++    try:
++        cpus = len(os.sched_getaffinity(0))  # honors taskset/cgroup pins
++    except AttributeError:  # platforms without sched_getaffinity
++        cpus = os.cpu_count() or 1
++    os.environ.setdefault("RAYON_NUM_THREADS", str(max(1, cpus // 8)))
++
++
+ def _validate_watermark_request(sampling_params: SamplingParams) -> None:
+     watermark = sampling_params.watermark
+     features = get_exec().features
+@@ -630,7 +655,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             else:
+                 self.processor = _processor
+                 self.tokenizer = get_tokenizer_from_processor(self.processor)
+-                os.environ["TOKENIZERS_PARALLELISM"] = "false"
++                _apply_mm_tokenizer_env_defaults()
+         else:
+             self.mm_processor = self.processor = None
+ 
+diff --git a/sglang/srt/models/dflash.py b/sglang/srt/models/dflash.py
+index 03b38377..52e90a21 100644
+--- a/sglang/srt/models/dflash.py
++++ b/sglang/srt/models/dflash.py
+@@ -53,6 +53,8 @@ from sglang.srt.utils.hf_transformers_utils import get_rope_config
+ _is_npu = is_npu()
+ if _is_npu:
+     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
++from sglang.srt.utils.active_log import log_once, seen as _proof_seen
++
+ logger = logging.getLogger(__name__)
+ 
+ try:
+diff --git a/sglang/srt/rocm_muse_spark/fused_muse_spark_routing.py b/sglang/srt/rocm_muse_spark/fused_muse_spark_routing.py
+index 0b07a0f1..a02c3efb 100644
+--- a/sglang/srt/rocm_muse_spark/fused_muse_spark_routing.py
++++ b/sglang/srt/rocm_muse_spark/fused_muse_spark_routing.py
+@@ -21,6 +21,8 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.triton_fast_launch import fast_launch
++
+ from sglang.kernels.jit.utils import is_arch_support_pdl
+ from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp
+ from sglang.srt.utils import fast_topk
+@@ -101,6 +103,7 @@ def _select_expert_and_score(
+ # =============================================================================
+ 
+ 
++@fast_launch
+ @triton.jit
+ def fused_muse_spark_routing_kernel_topk8(
+     gating_output_ptr,
+@@ -246,6 +249,7 @@ def fused_muse_spark_routing_kernel_topk8(
+ # =============================================================================
+ 
+ 
++@fast_launch
+ @triton.jit
+ def fused_muse_spark_routing_kernel(
+     # Input pointers
+diff --git a/sglang/srt/rocm_muse_spark/fused_norm_gate.py b/sglang/srt/rocm_muse_spark/fused_norm_gate.py
+index da74c34a..67de0135 100644
+--- a/sglang/srt/rocm_muse_spark/fused_norm_gate.py
++++ b/sglang/srt/rocm_muse_spark/fused_norm_gate.py
+@@ -14,6 +14,8 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.triton_fast_launch import fast_launch
++
+ from sglang.srt.rocm_muse_spark import fused_op_tuning
+ from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp, FusedOpBackend
+ 
+@@ -39,6 +41,7 @@ def _as_grouped_gate_view(
+     return gate
+ 
+ 
++@fast_launch
+ @triton.jit
+ def _rms_norm_gate_fwd_kernel(
+     X,  # [N, D] input (contiguous, row-stride = D)
+diff --git a/sglang/srt/rocm_muse_spark/fused_norm_residual.py b/sglang/srt/rocm_muse_spark/fused_norm_residual.py
+index 438c8961..4167eac6 100644
+--- a/sglang/srt/rocm_muse_spark/fused_norm_residual.py
++++ b/sglang/srt/rocm_muse_spark/fused_norm_residual.py
+@@ -18,6 +18,8 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.triton_fast_launch import fast_launch
++
+ from sglang.srt.rocm_muse_spark import fused_op_tuning
+ from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp
+ from sglang.srt.rocm_muse_spark.layers import (
+@@ -47,6 +49,7 @@ def _fused_norm_residual_config(
+     return cfg["num_warps"], cfg["num_stages"], extra
+ 
+ 
++@fast_launch
+ @triton.jit
+ def _fused_norm_residual_triton_kernel(
+     BRANCH,
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index 2b584b93..f41e38bd 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -1382,7 +1382,7 @@ class MuseSpark1xModel(nn.Module):
+                     sp=sp,
+                 )
+                 if i in self.layers_to_capture:
+-                    aux_hidden_states.append(stream.to(torch.bfloat16))
++                    aux_hidden_states.append(stream)
+             # == self.norm(norm_input).to(bf16) from the last boundary
+             hidden_states = attn_input
+             if sp is not None:
+@@ -1394,7 +1394,7 @@ class MuseSpark1xModel(nn.Module):
+             for i, layer in enumerate(self.layers):
+                 stream = layer(positions, stream, forward_batch)
+                 if i in self.layers_to_capture:
+-                    aux_hidden_states.append(stream.to(torch.bfloat16))
++                    aux_hidden_states.append(stream)
+             norm_input = stream.to(torch.bfloat16)
+             hidden_states = self.norm(norm_input).to(torch.bfloat16)
+         if self.layers_to_capture:
+diff --git a/sglang/srt/rocm_muse_spark/muse_moe_triton.py b/sglang/srt/rocm_muse_spark/muse_moe_triton.py
+index 1ca549ca..38b747e2 100644
+--- a/sglang/srt/rocm_muse_spark/muse_moe_triton.py
++++ b/sglang/srt/rocm_muse_spark/muse_moe_triton.py
+@@ -45,6 +45,7 @@ def _fp4_e2m1_to_f32(n):
+     return tl.where(sign == 1, -mag, mag)
+ 
+ 
++@fast_launch
+ @triton.jit
+ def fused_moe_gemm_kernel(
+     a_ptr,
+@@ -240,6 +241,7 @@ def fused_moe_gemm_kernel(
+             tl.store(c_ptrs + N * stride_cn, acc2, mask=token_mask[:, None])
+ 
+ 
++@fast_launch
+ @triton.jit
+ def _splitk_silu_mul_kernel(
+     part_ptr,
+@@ -265,6 +267,7 @@ def _splitk_silu_mul_kernel(
+ 
+ 
+ # ------------------------------------------------------------------------- finalize
++@fast_launch
+ @triton.jit
+ def finalize_norm_weighted_sum_kernel(
+     y_ptr,  # [M*TOP_K, H] per-slot expert outputs (rows of non-local slots are unread)
+@@ -384,6 +387,7 @@ def moe_align_block_size_torch(
+     return sorted_token_ids, expert_ids, num_tokens_post_padded
+ 
+ 
++@fast_launch
+ @triton.jit
+ def _map_local_ids_kernel(
+     ids_ptr, out_ptr, n, local_start, num_local, BLOCK: tl.constexpr
+@@ -454,6 +458,7 @@ def moe_align_block_size_sgl(
+     return sorted_ids, expert_ids, num_post
+ 
+ 
++@fast_launch
+ @triton.jit
+ def _align_small_kernel(
+     ids_ptr,
+diff --git a/sglang/srt/rocm_muse_spark/muse_qk_norm.py b/sglang/srt/rocm_muse_spark/muse_qk_norm.py
+index 4127632f..227877ff 100644
+--- a/sglang/srt/rocm_muse_spark/muse_qk_norm.py
++++ b/sglang/srt/rocm_muse_spark/muse_qk_norm.py
+@@ -14,7 +14,10 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.triton_fast_launch import fast_launch
+ 
++
++@fast_launch
+ @triton.jit
+ def _qk_norm_kernel(
+     Q,
+diff --git a/sglang/srt/speculative/dflash_worker_v2.py b/sglang/srt/speculative/dflash_worker_v2.py
+index 547c7fd6..ad387070 100644
+--- a/sglang/srt/speculative/dflash_worker_v2.py
++++ b/sglang/srt/speculative/dflash_worker_v2.py
+@@ -111,6 +111,8 @@ _is_npu = is_npu()
+ if TYPE_CHECKING:
+     from sglang.srt.model_executor.model_runner import ModelRunner
+ 
++from sglang.srt.utils.active_log import log_once, seen as _proof_seen
++
+ logger = logging.getLogger(__name__)
+ 
+ _FusedKVMaterializeHelper = None
+diff --git a/sglang/srt/utils/active_log.py b/sglang/srt/utils/active_log.py
+new file mode 100644
+index 00000000..320f9da4
+--- /dev/null
++++ b/sglang/srt/utils/active_log.py
+@@ -0,0 +1,39 @@
++"""One-time path-active lines for the optimized serving paths.
++
++Each path logs at most ONE INFO line per process, on its first use (normally during warmup or CUDA-graph capture,
++i.e. at init), and nothing afterwards: no per-step logging, no counters, and no device reads. After the first call
++the per-call cost is one set lookup. Callers pass only host values that are already at hand.
++
++- ``log_active(path, width)``: "<path> ACTIVE (captured|served, width=N)" ("served" = first eager call; the word is
++  kept for the point runners' existing greps).
++- ``log_once(key, msg, *args)``: an arbitrary one-time line under ``key``; ``seen(key)`` lets a caller skip building
++  the arguments on every later call.
++"""
++
++import logging
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++_seen: set = set()
++
++
++def seen(key) -> bool:
++    """True once ``key`` has logged: callers test it before building a message's arguments."""
++    return key in _seen
++
++
++def log_once(key, msg: str, *args) -> None:
++    if key in _seen:
++        return
++    _seen.add(key)
++    if logger.isEnabledFor(logging.INFO):
++        logger.info(msg, *args)
++
++
++def log_active(path: str, width: int = 0) -> None:
++    if path in _seen:
++        return
++    captured = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
++    log_once(path, "%s ACTIVE (%s, width=%d)", path, "captured" if captured else "served", width)
+diff --git a/test/registered/kernels/ops/muse_spark/test_triton_fast_launch.py b/test/registered/kernels/ops/muse_spark/test_triton_fast_launch.py
+new file mode 100644
+index 00000000..79c3ef74
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_triton_fast_launch.py
+@@ -0,0 +1,172 @@
++"""sglang.kernels.triton_fast_launch: the cached-specialization launch picks exactly the CompiledKernel Triton's own
++JITFunction.run would launch, for every specialization input (pointer alignment, int == 1 / % 16, int width, dtype,
++2 GB storage, constexpr, launch options), falls back to the plain path for what it does not model, and writes the
++same bytes."""
++
++import pytest
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.triton_fast_launch import FastLaunchKernel, fast_launch, fast_launch_supported
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
++
++pytestmark = pytest.mark.skipif(
++    not torch.cuda.is_available() or not fast_launch_supported(), reason="Triton 3.7 HIP fast launch"
++)
++
++
++@triton.jit
++def _axpy(x, y, out, n, stride, alpha, BLOCK: tl.constexpr, ADD: tl.constexpr):
++    pid = tl.program_id(0)
++    o = pid * BLOCK + tl.arange(0, BLOCK)
++    m = o < n
++    v = tl.load(x + o * stride, mask=m, other=0.0).to(tl.float32) * alpha
++    if ADD:
++        v += tl.load(y + o * stride, mask=m, other=0.0).to(tl.float32)
++    tl.store(out + o * stride, v.to(out.dtype.element_ty), mask=m)
++
++
++def _triton_choice(fn, args, kwargs):
++    """The CompiledKernel JITFunction.run would launch for this call (jit.py:720-746), from Triton's own binder."""
++    from triton import knobs
++    from triton.runtime.driver import driver
++    from triton.runtime.jit import compute_cache_key
++
++    kw = dict(kwargs)
++    kw["debug"] = kw.get("debug", fn.debug) or knobs.runtime.debug
++    kw["instrumentation_mode"] = knobs.compilation.instrumentation_mode
++    kernel_cache, kernel_key_cache, _, _, binder = fn.device_caches[driver.active.get_current_device()]
++    _, spec, opts = binder(*args, **kw)
++    return kernel_cache.get(compute_cache_key(kernel_key_cache, spec, opts))
++
++
++def _call(fk, n, dtype=torch.float32, offset=0, stride=1, alpha=0.5, add=True, block=64, extra=None, **opts):
++    buf = [torch.randn(n * stride + offset + 16, device="cuda").to(dtype) for _ in range(3)]
++    x, y, out = (b[offset:] for b in buf)
++    grid = (triton.cdiv(n, block),)
++    args = (x, y, out, n, stride, alpha)
++    kwargs = dict(BLOCK=block, ADD=add, **opts)
++    got = fk[grid](*args, **kwargs)
++    torch.cuda.synchronize()
++    return got, args, kwargs, out
++
++
++def test_wraps_only_jit_functions():
++    assert isinstance(fast_launch(_axpy), FastLaunchKernel)
++    assert fast_launch(len) is len
++
++
++@pytest.mark.parametrize(
++    "case",
++    [dict(), dict(offset=1), dict(offset=4), dict(n=1), dict(n=16 * 37), dict(stride=1), dict(stride=16),
++     dict(stride=3), dict(dtype=torch.bfloat16), dict(dtype=torch.float16, offset=8), dict(add=False),
++     dict(block=128), dict(alpha=2.0), dict(num_warps=8), dict(n=2**31 + 16, stride=1)],
++)
++def test_same_kernel_as_triton_dispatch(case):
++    """After a warm call, the fast path's choice is the very object Triton's dispatch picks, for every input that
++    feeds a specialization (alignment flips, int == 1 / % 16, dtypes, constexprs, options)."""
++    if case.get("n", 0) > 2**30:
++        pytest.skip("int64 width covered by test_int_width")
++    fk = FastLaunchKernel(_axpy)
++    case = dict(case)
++    n = case.pop("n", 1000)
++    _call(fk, n, **case)  # first call: plain path, cached under the fast key
++    hits = fk.hits
++    got, args, kwargs, _ = _call(fk, n, **case)  # second call: fast path (fresh buffers, same key class)
++    assert fk.hits == hits + 1, "the second call must be a fast launch"
++    assert got is _triton_choice(_axpy, args, kwargs)
++
++
++def test_alignment_flip_does_not_reuse():
++    """An aligned launch is cached; a misaligned pointer must get Triton's misaligned specialization, not it."""
++    fk = FastLaunchKernel(_axpy)
++    aligned, *_ = _call(fk, 1000)
++    mis, args, kwargs, _ = _call(fk, 1000, offset=1)
++    assert mis is _triton_choice(_axpy, args, kwargs)
++    assert mis is not aligned
++
++
++def test_int_specializations_split():
++    fk = FastLaunchKernel(_axpy)
++    a, *_ = _call(fk, 1000, stride=1)
++    b, args, kwargs, _ = _call(fk, 1000, stride=16)
++    c, args3, kwargs3, _ = _call(fk, 1000, stride=3)
++    assert a is not b and b is not c
++    assert b is _triton_choice(_axpy, args, kwargs) and c is _triton_choice(_axpy, args3, kwargs3)
++
++
++def test_bytes_match_plain_path():
++    """Fast-path launches (after the caching miss) write exactly what the plain JIT launch writes into an identical
++    copy of the output buffer (untouched elements included)."""
++    fk = FastLaunchKernel(_axpy)
++    for case in (dict(), dict(offset=4, dtype=torch.bfloat16), dict(stride=3, add=False)):
++        dtype, offset, stride = case.get("dtype", torch.float32), case.get("offset", 0), case.get("stride", 1)
++        n, block = 777, 64
++        for _ in range(3):  # miss, then hits
++            buf = [torch.randn(n * stride + offset + 16, device="cuda").to(dtype) for _ in range(3)]
++            x, y, out = (t[offset:] for t in buf)
++            ref = out.clone()
++            kwargs = dict(BLOCK=block, ADD=case.get("add", True))
++            fk[(triton.cdiv(n, block),)](x, y, out, n, stride, 0.5, **kwargs)
++            _axpy[(triton.cdiv(n, block),)](x, y, ref, n, stride, 0.5, **kwargs)
++            torch.cuda.synchronize()
++            assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
++    assert fk.hits == 6  # rounds 2 and 3 of each case were fast launches
++
++
++def test_unmodelled_arguments_take_the_plain_path():
++    """A forced miss: an argument type the key does not model is never cached."""
++    fk = FastLaunchKernel(_axpy)
++    x = torch.randn(64, device="cuda")
++
++    class Weird(int):  # an int subclass: Triton sees an int, the key refuses it
++        pass
++
++    for _ in range(2):
++        fk[(1,)](x, x, x, Weird(64), 1, 0.5, BLOCK=64, ADD=True)
++    assert not fk._cache
++
++
++def test_launch_hooks_see_fast_launches():
++    """The fast launch goes through Triton's public CompiledKernel[grid] launch, which hands the registered launch
++    hooks and the launch metadata to the launcher as JITFunction.run does: a profiler hook sees every launch."""
++    from triton import knobs
++
++    fk = FastLaunchKernel(_axpy)
++    _call(fk, 100)  # miss: the plain path fills the cache
++    seen = []
++
++    def hook(metadata):
++        seen.append(metadata.get()["name"])
++
++    knobs.runtime.launch_enter_hook.add(hook)
++    try:
++        hits = fk.hits
++        _call(fk, 100)
++    finally:
++        knobs.runtime.launch_enter_hook.remove(hook)
++    assert fk.hits == hits + 1, "the call must still be a fast launch"
++    assert seen == ["_axpy"], seen  # the hook ran once, for the fast launch, with the kernel's metadata
++
++
++def test_int_width_splits():
++    """An int argument crossing int32 range gets Triton's i64 specialization (n = 0: no element is touched)."""
++    fk = FastLaunchKernel(_axpy)
++    x = torch.zeros(64, device="cuda")
++    for stride in (1, 2**33, 2**33 + 16):
++        args, kwargs = (x, x, x, 0, stride, 0.5), dict(BLOCK=64, ADD=True)
++        fk[(1,)](*args, **kwargs)
++        hits = fk.hits
++        got = fk[(1,)](*args, **kwargs)
++        torch.cuda.synchronize()
++        assert fk.hits == hits + 1
++        assert got is _triton_choice(_axpy, args, kwargs)
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/scheduler/test_extend_shape_warmup.py b/test/registered/scheduler/test_extend_shape_warmup.py
+new file mode 100644
+index 00000000..e290ab09
+--- /dev/null
++++ b/test/registered/scheduler/test_extend_shape_warmup.py
+@@ -0,0 +1,69 @@
++import asyncio
++import unittest
++from unittest import mock
++
++from sglang.srt.entrypoints import warmup
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++
++class ExtendShapeWarmupTest(unittest.TestCase):
++    def test_batches_cover_the_shape_classes(self):
++        chunk = 16384
++        batches = warmup.extend_shape_batches(chunk)
++        singles = {lengths[0] for p, lengths, _ in batches if len(lengths) == 1 and not p}
++        # small-batch MoE alignment (<= 8 tokens x top-8), each one separately
++        self.assertTrue(set(range(1, 9)) <= singles)
++        # == 1, odd and multiple-of-16 row counts around the bucket edges
++        self.assertTrue({15, 16, 17, 8191, 8192, 8193} <= singles)
++        # a full chunk, one row past it, and a chunked prompt resuming on its prefix
++        self.assertTrue({chunk - 1, chunk, chunk + 1} <= singles)
++        self.assertTrue(any(n > chunk + 1 for n in singles))
++        fresh = {len(lengths) for p, lengths, _ in batches if not p}
++        shared = {len(lengths) for p, lengths, _ in batches if p}
++        for sizes in (fresh, shared):
++            self.assertTrue({2, 3, 16, 17, 32, 33, 64} <= sizes)
++        # shared prefixes whose page count (16-token pages) is and is not a multiple of 16
++        pages = {(p // 16) % 16 == 0 for p, _, _ in batches if p}
++        self.assertEqual(pages, {True, False})
++        # long-context decodes (split-KV attention)
++        self.assertTrue(any(min(lengths) > 2048 and len(lengths) > 1 for _, lengths, _ in batches))
++        self.assertTrue(all(m >= 2 for _, _, m in batches))
++
++    def test_registered_and_requests_distinct_share_prefixes_and_fit_the_context(self):
++        self.assertIs(warmup._warmup_registry["extend_shapes"], warmup.extend_shapes)
++        sent = []
++
++        async def generate_request(req, request):
++            sent.append(req)
++            yield {}
++
++        tm = mock.Mock()
++        tm.model_config.context_len = 20000
++        tm.server_args.chunked_prefill_size = 16384
++        tm.generate_request = generate_request
++        asyncio.run(warmup.extend_shapes("null", tm))
++        batches = warmup.extend_shape_batches(16384)
++        n_prefixed = sum(1 for p, _, _ in batches if p)
++        self.assertEqual(len(sent), len(batches) + n_prefixed)
++        prompts = [tuple(ids) for req in sent for ids in req.input_ids]
++        # every prompt is new except that a shared prefix is sent once on its own first
++        self.assertEqual(len(prompts), len(set(prompts)))
++        i = 0
++        for p, lengths, _ in batches:
++            if p:
++                prefix = sent[i].input_ids[0]
++                self.assertEqual(len(prefix), p)
++                i += 1
++                self.assertTrue(all(ids[:p] == prefix for ids in sent[i].input_ids))
++            self.assertEqual(len(sent[i].input_ids), len(lengths))
++            i += 1
++        for req in sent:
++            new = req.sampling_params["max_new_tokens"]
++            self.assertTrue(all(len(ids) + new <= 20000 for ids in req.input_ids))
++            self.assertTrue(req.sampling_params["ignore_eos"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/scheduler/test_no_token_admission_stops_pass.py b/test/registered/scheduler/test_no_token_admission_stops_pass.py
+new file mode 100644
+index 00000000..d80d481c
+--- /dev/null
++++ b/test/registered/scheduler/test_no_token_admission_stops_pass.py
+@@ -0,0 +1,220 @@
++"""Stock NO_TOKEN admission semantics (upstream FCFS): the prefill admission
++pass stops at the FIRST NO_TOKEN candidate -- no skip-ahead past a stalled
++head -- with the stock batch_is_full rule and the added-checked staged-Mamba
++revert (session-held slots never freed). Drives the REAL
++Scheduler._get_new_batch_prefill_raw on a fake self. CPU-only.
++"""
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++# The scheduler import chain probes the device at module level (fp8_kernel's
++# is_gfx1250_supported -> torch.cuda.get_device_properties), so the sglang
++# imports must stay lazy and the test needs a GPU runtime present.
++pytestmark = pytest.mark.skipif(
++    not torch.cuda.is_available(), reason="scheduler import chain probes the HIP device"
++)
++
++
++def _mods():
++    import sglang.srt.managers.scheduler as sched_mod
++    from sglang.srt.managers.schedule_policy import AddReqResult
++    from sglang.srt.managers.scheduler import Scheduler
++
++    return sched_mod, AddReqResult, Scheduler
++
++
++class _Idx:
++    def __init__(self, tag):
++        self.tag = tag
++
++    def unsqueeze(self, _dim):
++        return ("unsqueezed", self.tag)
++
++
++def _req(name, holds_mamba=False, session=None):
++    return SimpleNamespace(
++        name=name,
++        kv=SimpleNamespace(
++            mamba_cow_src_index="staged",
++            mamba_needs_clear=True,
++            holds_mamba=holds_mamba,
++            mamba_pool_idx=_Idx(name),
++            holds_kv=False,
++        ),
++        session=session,
++        token_indices_to_pool=None,
++        beam_group=None,
++        lora_id=None,
++        init_next_round_input=lambda tree_cache: None,
++    )
++
++
++class _FakeAdder:
++    """add_one_req returns the scripted result per request name."""
++
++    def __init__(self, script, add_req_result):
++        self._R = add_req_result
++        self.script = dict(script)
++        self.calls = []
++        self.can_run_list = []
++        self.preempt_list = []
++        self.new_chunked_req = None
++        self.rem_chunk_tokens = 0
++
++    def budget_state(self):
++        return self._R.CONTINUE
++
++    def add_one_req(self, req, has_chunked_req, truncation_align_size):
++        self.calls.append(req.name)
++        res = self.script[req.name]
++        if res == self._R.CONTINUE:
++            self.can_run_list.append(req)
++        return res
++
++
++class _RunningBatch:
++    def __init__(self, empty=True):
++        self.reqs = []
++        self.batch_is_full = False
++        self._empty = empty
++
++    def is_empty(self):
++        return self._empty
++
++
++def _fake_self(adder, waiting, mamba_frees):
++    allocator = SimpleNamespace(
++        free=lambda idx: mamba_frees.append(idx),
++    )
++    return SimpleNamespace(
++        grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
++        enable_priority_preemption=False,
++        is_hybrid_swa=True,
++        waiting_queue=list(waiting),
++        chunked_req=None,
++        min_free_slots_delayer=None,
++        get_num_allocatable_reqs=lambda *a, **k: 64,
++        policy=SimpleNamespace(calc_priority=lambda *a, **k: None),
++        processed_tokens_counter=0,
++        chunked_prefill_size=16384,
++        tp_worker=SimpleNamespace(
++            model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
++        ),
++        get_prefill_adder_class=lambda: (lambda *a, **k: adder),
++        new_token_ratio_tracker=SimpleNamespace(current=1.0),
++        max_prefill_tokens=16384,
++        is_mixed_chunk=False,
++        priority_scheduling_preemption_threshold=10,
++        max_prefill_bs=16384,
++        max_running_requests=32,
++        prefill_delayer=None,
++        dllm_config=None,
++        enable_lora=False,
++        lora_drainer=None,
++        req_to_token_pool=SimpleNamespace(),  # no mamba_allocator attr
++        tree_cache=SimpleNamespace(
++            buffer_pipeline=None,
++            req_to_token_pool=SimpleNamespace(mamba_allocator=allocator),
++            storage_prefetch_retries=None,
++        ),
++        page_size=16,
++        token_to_kv_pool_allocator=SimpleNamespace(),
++        enable_hicache_storage=False,
++        enable_lmcache=False,
++        truncation_align_size=None,
++    )
++
++
++@pytest.fixture()
++def _schedule_stub(monkeypatch):
++    sched_mod, _, _ = _mods()
++    monkeypatch.setattr(
++        sched_mod,
++        "get_schedule",
++        lambda: SimpleNamespace(prefill_max_requests=None),
++        raising=True,
++    )
++
++
++def _adder(script):
++    _, AddReqResult, _ = _mods()
++    R = AddReqResult
++    return _FakeAdder({k: getattr(R, v) for k, v in script.items()}, R)
++
++
++def _run(fake, rb):
++    _, _, Scheduler = _mods()
++    return Scheduler._get_new_batch_prefill_raw(
++        fake, prefill_delayer_single_pass=None, running_batch=rb
++    )
++
++
++def test_pass_stops_at_first_no_token(_schedule_stub):
++    head = _req("head")
++    tail = _req("tail")
++    adder = _adder({"head": "NO_TOKEN", "tail": "CONTINUE"})
++    frees = []
++    fake = _fake_self(adder, [head, tail], frees)
++    rb = _RunningBatch(empty=True)
++    batch, rb_out = _run(fake, rb)
++    assert batch is None and rb_out is rb
++    # FCFS: exactly one admission attempt; the smaller tail is NOT admitted
++    # past the stalled head.
++    assert adder.calls == ["head"]
++    assert adder.can_run_list == []
++    # The rejected head stays first in the waiting queue for the next pass.
++    assert fake.waiting_queue[0] is head
++    # Stock rule: nothing can be served and the running batch is empty.
++    assert rb.batch_is_full is False
++
++
++def test_no_token_sets_batch_full_when_running_nonempty(_schedule_stub):
++    head = _req("head")
++    adder = _adder({"head": "NO_TOKEN"})
++    frees = []
++    fake = _fake_self(adder, [head], frees)
++    rb = _RunningBatch(empty=False)
++    _run(fake, rb)
++    assert adder.calls == ["head"]
++    # Stock rule: a non-empty running batch can serve, so the pass marks full.
++    assert rb.batch_is_full is True
++
++
++def test_rejected_head_gets_added_checked_revert(_schedule_stub):
++    head = _req("head", holds_mamba=True)
++    adder = _adder({"head": "NO_TOKEN"})
++    frees = []
++    fake = _fake_self(adder, [head], frees)
++    _run(fake, _RunningBatch(empty=True))
++    assert head.kv.mamba_cow_src_index is None
++    assert head.kv.mamba_needs_clear is False
++    assert frees == [("unsqueezed", "head")]
++    assert head.kv.mamba_pool_idx is None
++
++
++def test_session_held_slot_not_freed(_schedule_stub):
++    head = _req("head", holds_mamba=True, session="s")
++    adder = _adder({"head": "NO_TOKEN"})
++    frees = []
++    fake = _fake_self(adder, [head], frees)
++    _run(fake, _RunningBatch(empty=True))
++    assert head.kv.mamba_cow_src_index is None
++    assert frees == []  # session-owned lifecycle: no double-free
++    assert head.kv.mamba_pool_idx is not None
++
++
++def test_skip_ahead_helper_removed():
++    sched_mod, _, _ = _mods()
++    assert not hasattr(sched_mod, "admission_no_token_skip")
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/scheduler/test_request_broadcast_shm.py b/test/registered/scheduler/test_request_broadcast_shm.py
+new file mode 100644
+index 00000000..7f6583c2
+--- /dev/null
++++ b/test/registered/scheduler/test_request_broadcast_shm.py
+@@ -0,0 +1,113 @@
++"""Request broadcast over the TP shared-memory MessageQueue (host-review lever 3).
++
++* Transport parity: over the same 2-rank gloo group, MessageQueue.broadcast_object delivers the SAME values and
++  types as broadcast_pyobj for an empty list, a small list, a payload larger than max_chunk_bytes (the zmq side
++  path), and a custom object -- and the writer gets its ORIGINAL list object back, as broadcast_pyobj does on src.
++* Receiver gate (source-level): the mq path requires mq_broadcaster + pp_size == 1 + no remote readers, keeps the
++  stock broadcast_pyobj call verbatim as the fallback, emits the one-time ACTIVE proof line, and introduces no new
++  environment variable (SGLANG_USE_MESSAGE_QUEUE_BROADCASTER is the pre-existing upstream knob read by
++  parallel_state at group creation).
++
++CPU only: python3 -m pytest -q test/registered/scheduler/test_request_broadcast_shm.py
++"""
++
++import inspect
++import os
++import pickle
++
++import pytest
++import torch
++import torch.multiprocessing as mp
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++
++class _Obj:
++    def __init__(self, x):
++        self.x = x
++
++    def __eq__(self, other):
++        return type(other) is _Obj and other.x == self.x
++
++
++def _payloads():
++    return [
++        [],
++        ["a", 1, {"k": (2, 3)}],
++        [os.urandom(64 * 1024)],  # > max_chunk_bytes=16384 -> the side-channel path
++        [_Obj(7), _Obj([1, 2])],
++    ]
++
++
++def _worker(rank, world, port, results):
++    os.environ["MASTER_ADDR"] = "127.0.0.1"
++    os.environ["MASTER_PORT"] = str(port)
++    torch.distributed.init_process_group("gloo", rank=rank, world_size=world)
++    pg = torch.distributed.group.WORLD
++    from sglang.srt.distributed.device_communicators.shm_broadcast import MessageQueue
++    from sglang.srt.utils.common import broadcast_pyobj
++
++    mq = MessageQueue.create_from_process_group(pg, max_chunk_bytes=16384, max_chunks=8)
++    out = []
++    for p in _payloads():
++        got_mq = mq.broadcast_object(p if rank == 0 else None)
++        got_py = broadcast_pyobj(p if rank == 0 else [], rank, pg, src=0)
++        out.append((rank == 0 and got_mq is p, pickle.dumps(got_mq) == pickle.dumps(got_py),
++                    [type(x).__name__ for x in got_mq]))
++    results[rank] = out
++    torch.distributed.barrier()
++    torch.distributed.destroy_process_group()
++
++
++def test_mq_matches_broadcast_pyobj_two_ranks():
++    mp_ctx = mp.get_context("spawn")
++    with mp_ctx.Manager() as mgr:
++        results = mgr.dict()
++        port = 29531
++        procs = [mp_ctx.Process(target=_worker, args=(r, 2, port, results)) for r in range(2)]
++        for p in procs:
++            p.start()
++        for p in procs:
++            p.join(180)
++            assert p.exitcode == 0, f"worker failed (exitcode {p.exitcode})"
++        for rank in (0, 1):
++            for i, (writer_identity, equal, types_) in enumerate(results[rank]):
++                assert equal, f"rank {rank} payload {i}: mq != broadcast_pyobj"
++                if rank == 0:
++                    assert writer_identity, f"writer did not get its original list back (payload {i})"
++
++
++def _receiver_source():
++    # Resolve via the installed/available sglang package, not test-file-relative
++    # path math: the suite layout may not keep test/ beside sglang/ (w09 gate run).
++    import sglang
++
++    path = os.path.join(os.path.dirname(sglang.__file__), "srt", "managers",
++                        "scheduler_components", "request_receiver.py")
++    return open(path).read()
++
++
++def test_gate_fallback_proofline_and_no_new_env():
++    src = _receiver_source()
++    gate = src.index('mq = getattr(tp_group, "mq_broadcaster", None)')
++    assert "get_parallel().pp_size == 1" in src[gate:gate + 400]
++    assert 'getattr(mq, "n_remote_reader", 0) == 0' in src[gate:gate + 400]
++    # stock fallback kept verbatim
++    assert "recv_reqs = broadcast_pyobj(" in src[gate:]
++    assert "src=tp_group.ranks[0]" in src[gate:]
++    # one-time ACTIVE proof line
++    assert src.count("MessageQueue ACTIVE") == 1
++    assert "_mq_request_broadcast_logged" in src
++    # no new env: the only env knob involved is the pre-existing upstream one, not read here
++    assert "SGLANG_USE_MESSAGE_QUEUE_BROADCASTER" not in src.replace(
++        "SGLANG_USE_MESSAGE_QUEUE_BROADCASTER,", "", 1)  # allowed once, inside the comment
++    assert "environ" not in src.split("def _pull_raw_reqs")[0].split("import")[0]
++    assert os.getenv("___never") is None  # keep os import honest
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/scheduler/test_scheduler_env_inherit.py b/test/registered/scheduler/test_scheduler_env_inherit.py
+new file mode 100644
+index 00000000..e16770f0
+--- /dev/null
++++ b/test/registered/scheduler/test_scheduler_env_inherit.py
+@@ -0,0 +1,72 @@
++"""Scheduler subprocesses get the launcher's environment by plain inheritance (CPU only).
++
++The engine starts its scheduler processes with multiprocessing's spawn start method
++(engine.py: ``mp.set_start_method("spawn", force=True)`` then ``mp.Process(target=run_scheduler_process, ...)``); a
++spawned child starts with the parent's ``os.environ`` as of ``Process.start()``. The former
++``SGLANG_NCCL_ENV_SNAPSHOT`` copy / restore side channel is removed: its restore never fired in any measured point
++(no "Restored launcher env" line in the c1-c64 server logs), so it carried nothing the plain inheritance did not.
++This pins that mechanism: every launcher comm / init key the parent holds, including keys set at runtime after
++import and tuning keys, reaches a spawned child unchanged, a key the parent removed does not reappear, and no
++module of the package reads or writes the snapshot variable any more.
++
++  python3 -m pytest test/registered/scheduler/test_scheduler_env_inherit.py -q
++"""
++
++import importlib.util
++import multiprocessing as mp
++import os
++
++import pytest
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++KEYS = {
++    "NCCL_SOCKET_IFNAME": "lo",
++    "NCCL_IB_DISABLE": "1",
++    "GLOO_SOCKET_IFNAME": "lo",
++    "NCCL_MIN_NCHANNELS": "112",
++    "SGLANG_HUGEPAGE_SIZE": "THP",
++    "SGLANG_THP_POPULATE": "parallel:8",
++    "HIP_VISIBLE_DEVICES": "0,1",
++    "ROCR_VISIBLE_DEVICES": "0,1",
++}
++GONE = "NCCL_ALGO"
++
++
++def _child(q):  # top-level so the spawn context can pickle it
++    q.put({k: os.environ.get(k) for k in (*KEYS, GONE)})
++
++
++def test_spawned_child_inherits_launcher_env(monkeypatch):
++    for k, v in KEYS.items():
++        monkeypatch.setenv(k, v)
++    monkeypatch.setenv(GONE, "Ring")
++    monkeypatch.delenv(GONE)  # removed by the parent before the spawn: must not reach the child
++    ctx = mp.get_context("spawn")
++    q = ctx.Queue()
++    p = ctx.Process(target=_child, args=(q,))
++    p.start()
++    try:
++        got = q.get(timeout=60)
++    finally:
++        p.join(timeout=60)
++    assert got == {**KEYS, GONE: None}
++
++
++def test_no_env_snapshot_side_channel():
++    root = importlib.util.find_spec("sglang").submodule_search_locations[0]
++    hits = []
++    for dirpath, _, files in os.walk(root):
++        for name in files:
++            if name.endswith(".py"):
++                path = os.path.join(dirpath, name)
++                with open(path, encoding="utf-8", errors="replace") as f:
++                    if "SGLANG_NCCL_ENV_SNAPSHOT" in f.read():
++                        hits.append(os.path.relpath(path, root))
++    assert not hits, hits
++
++
++if __name__ == "__main__":
++    raise SystemExit(pytest.main([__file__, "-q"]))
+diff --git a/test/registered/tokenizer/test_parallel_prompt_encode.py b/test/registered/tokenizer/test_parallel_prompt_encode.py
+new file mode 100644
+index 00000000..b9c145d1
+--- /dev/null
++++ b/test/registered/tokenizer/test_parallel_prompt_encode.py
+@@ -0,0 +1,75 @@
++"""parallel_prompt_encode: exact ids vs tokenizer.encode, a healthy rayon pool
++classified as parallel (the warm-up precedes the one-shot serial check), and a
++clean serial fallback when the pool is disabled. Pool state is process-global,
++so each scenario runs in its own subprocess."""
++
++import json
++import os
++import subprocess
++import sys
++import unittest
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++_SNAPSHOT = os.environ.get(
++    "MUSE_TOKENIZER_PATH",
++    "/hf/hub/models--amd--Muse-Spark-Open-816B-A42B-Quark-MXFP4/snapshots/"
++    "c7bc74fd64371315a091bc15f9723882eead0dc1",
++)
++
++_CHILD = r"""
++import json, sys
++from transformers import AutoTokenizer
++import sglang.srt.entrypoints.openai.parallel_prompt_encode as ppe
++
++tok = AutoTokenizer.from_pretrained(sys.argv[1])
++# Muse's splitter cuts only at added-token boundaries, so weave one in; find
++# an added token the plan actually splits on.
++body = "Tool output and analysis step with many diverse tokens 12345. " * 80
++plan = ppe._plan_for(tok)
++backend, specials_added, pattern, npattern, intra = plan
++text, chunks = None, 1
++for marker in list(tok.get_added_vocab())[:50]:
++    cand = (body + marker) * 160
++    n = len(ppe.split_prompt(cand, pattern, npattern, intra))
++    if n >= 8:
++        text, chunks = cand, n
++        break
++assert text is not None, "no splittable added token found"
++ref = tok.encode(text, add_special_tokens=False)
++got = ppe.parallel_prompt_encode(tok, text, {"add_special_tokens": False})
++print(json.dumps({"equal": got == ref, "parallel_ok": ppe._parallel_ok,
++                  "n": len(ref), "chunks": chunks}))
++"""
++
++
++class ParallelPromptEncodeTest(unittest.TestCase):
++    def _run(self, parallelism):
++        env = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM=parallelism)
++        out = subprocess.run(
++            [sys.executable, "-c", _CHILD, _SNAPSHOT],
++            capture_output=True, text=True, env=env, timeout=300,
++        )
++        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
++        return json.loads(out.stdout.strip().splitlines()[-1])
++
++    @unittest.skipUnless(os.path.isdir(_SNAPSHOT), "tokenizer snapshot not present")
++    def test_parallel_pool_exact_and_classified_healthy(self):
++        r = self._run("true")
++        self.assertGreaterEqual(r["chunks"], 8)
++        self.assertTrue(r["equal"])
++        self.assertTrue(r["parallel_ok"], "warmed pool misread as serial")
++        self.assertGreater(r["n"], 100_000)
++
++    @unittest.skipUnless(os.path.isdir(_SNAPSHOT), "tokenizer snapshot not present")
++    def test_serial_fallback_exact(self):
++        r = self._run("false")
++        self.assertGreaterEqual(r["chunks"], 8)
++        self.assertTrue(r["equal"])
++        self.assertIs(r["parallel_ok"], False, "serial pool not detected")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/tokenizer/test_tokenizer_env_defaults.py b/test/registered/tokenizer/test_tokenizer_env_defaults.py
+new file mode 100644
+index 00000000..d2e76a3c
+--- /dev/null
++++ b/test/registered/tokenizer/test_tokenizer_env_defaults.py
+@@ -0,0 +1,58 @@
++"""The multimodal tokenizer path's env defaults: applied when unset, never
++overriding an explicit operator setting."""
++
++import os
++import unittest
++from unittest import mock
++
++from sglang.srt.managers.tokenizer_manager import _apply_mm_tokenizer_env_defaults
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++
++def _env_without_defaults():
++    return {k: v for k, v in os.environ.items()
++            if k not in ("TOKENIZERS_PARALLELISM", "RAYON_NUM_THREADS")}
++
++
++class TokenizerEnvDefaultsTest(unittest.TestCase):
++    def test_defaults_applied_when_unset(self):
++        with mock.patch.dict(os.environ, _env_without_defaults(), clear=True), \
++                mock.patch.object(os, "sched_getaffinity", create=True,
++                                  return_value=frozenset(range(256))):
++            _apply_mm_tokenizer_env_defaults()
++            self.assertEqual(os.environ["TOKENIZERS_PARALLELISM"], "true")
++            # 256 usable CPUs -> 32 rayon threads (the swept optimum there).
++            self.assertEqual(os.environ["RAYON_NUM_THREADS"], "32")
++
++    def test_rayon_width_scales_with_cpu_allowance(self):
++        for cpus, width in ((8, "1"), (12, "1"), (64, "8"), (96, "12")):
++            with mock.patch.dict(os.environ, _env_without_defaults(),
++                                 clear=True), \
++                    mock.patch.object(os, "sched_getaffinity", create=True,
++                                      return_value=frozenset(range(cpus))):
++                _apply_mm_tokenizer_env_defaults()
++                self.assertEqual(os.environ["RAYON_NUM_THREADS"], width,
++                                 f"{cpus} CPUs")
++
++    def test_rayon_width_floor_without_affinity_api(self):
++        with mock.patch.dict(os.environ, _env_without_defaults(), clear=True), \
++                mock.patch.object(os, "sched_getaffinity", create=True,
++                                  side_effect=AttributeError), \
++                mock.patch.object(os, "cpu_count", return_value=4):
++            _apply_mm_tokenizer_env_defaults()
++            self.assertEqual(os.environ["RAYON_NUM_THREADS"], "1")
++
++    def test_explicit_settings_preserved(self):
++        with mock.patch.dict(
++            os.environ,
++            {"TOKENIZERS_PARALLELISM": "false", "RAYON_NUM_THREADS": "64"},
++        ):
++            _apply_mm_tokenizer_env_defaults()
++            self.assertEqual(os.environ["TOKENIZERS_PARALLELISM"], "false")
++            self.assertEqual(os.environ["RAYON_NUM_THREADS"], "64")
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,4 @@
+# reproduction working directory (InferenceX checkout, venv, weights, runs)
+work/
+__pycache__/
+*.pyc

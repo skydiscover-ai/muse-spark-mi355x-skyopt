@@ -1,0 +1,106 @@
+From 6debf2d78895410f91637fa5db1225412c61742d Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sun, 1 Nov 2026 02:49:50 +0000
+Subject: [PATCH 018/103] part 19: width-table picks: determinism enforced at
+ load and in the replay test
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../gemm/configs/README_verify_width_gemm.md  |  6 +++-
+ sglang/kernels/ops/gemm/verify_width_gemm.py  | 31 ++++++++++++++-----
+ .../muse_spark/test_gemm_dispatch_replay.py   |  7 +++++
+ 3 files changed, 35 insertions(+), 9 deletions(-)
+
+diff --git a/sglang/kernels/ops/gemm/configs/README_verify_width_gemm.md b/sglang/kernels/ops/gemm/configs/README_verify_width_gemm.md
+index eb7e60a7..65d5600d 100644
+--- a/sglang/kernels/ops/gemm/configs/README_verify_width_gemm.md
++++ b/sglang/kernels/ops/gemm/configs/README_verify_width_gemm.md
+@@ -97,7 +97,11 @@ its split-K partials are summed in ascending slice order with no atomics. They w
+    - aiter asm `splitk_clean` kernels are EXCLUDED (commit `4757f0c99`): their mean error was 2.0-2.5x the default
+      path's, i.e. an extra BF16 rounding, not a pure reorder.
+ 3. **What IS bitwise (and tested):**
+-   - A given row always runs the same fixed kernel, so its output does not depend on run or batch composition.
++   - A given row always runs the same fixed kernel. Its run/batch independence is ENFORCED, not implied
++     (v6 review A8): the loader (`verify_width_gemm._valid`) raises at pick load on an unknown libtype
++     (closed set - the excluded asm `splitk_clean` class cannot re-enter) or a hipBLASLt row without its
++     full solution-index pin, and `test_gemm_dispatch_replay.py` FAILS on any row whose two identical
++     calls differ bitwise (NONDET is a failure, not a note).
+    - Triton rows are deterministic (same inputs -> `torch.equal` outputs), and a captured call replays bitwise equal to
+      the eager tile (`test_triton_tile_is_deterministic_and_replays_as_eager`).
+    - Rows outside every bucket, other shapes and other devices provably keep the default path
+diff --git a/sglang/kernels/ops/gemm/verify_width_gemm.py b/sglang/kernels/ops/gemm/verify_width_gemm.py
+index e8b23c90..d3bda935 100644
+--- a/sglang/kernels/ops/gemm/verify_width_gemm.py
++++ b/sglang/kernels/ops/gemm/verify_width_gemm.py
+@@ -80,16 +80,31 @@ def _tables() -> tuple:
+ 
+ 
+ def _valid(key: str, entry) -> bool:
+-    """False (with a warning) for a "triton" row whose tile spec is malformed: that row keeps the default path."""
+-    if entry[0] != "triton":
++    """Validate a table row at pick load (v6 review A8: determinism enforced, not implied).
++
++    The libtype set is CLOSED: anything but hipblaslt / triton / torch raises at load, so the
++    excluded nondeterministic class (aiter asm ``splitk_clean``, atomics split-K - removed from
++    the table by provenance) cannot re-enter under a new libtype. hipBLASLt rows must carry the
++    full 3-field pin (libtype, int solution index, name string; the shipped table pins by
++    solution index - its name field is empty). "triton" rows keep the prior malformed-tile
++    warning path. Run-to-run output equality of every loaded pick is enforced per row by
++    test_gemm_dispatch_replay.py (two-call torch.equal; NONDET is a FAILURE there)."""
++    assert entry[0] in ("hipblaslt", "triton", "torch"), (
++        f"verify_width_gemm: {key} row has unknown libtype (closed set; excluded classes may not re-enter): {entry!r}"
++    )
++    if entry[0] == "triton":
++        try:
++            parse_tile(entry[2])
++        except ValueError:
++            logger.warning(
++                "verify_width_gemm: ignoring %s row with bad tile %r", key, entry[2]
++            )
++            return False
+         return True
+-    try:
+-        parse_tile(entry[2])
+-    except ValueError:
+-        logger.warning(
+-            "verify_width_gemm: ignoring %s row with bad tile %r", key, entry[2]
++    if entry[0] == "hipblaslt":
++        assert len(entry) == 3 and isinstance(entry[1], int) and isinstance(entry[2], str), (
++            f"verify_width_gemm: {key} hipblaslt row lacks its (libtype, solution index, name) pin: {entry!r}"
+         )
+-        return False
+     return True
+ 
+ 
+diff --git a/test/registered/kernels/ops/muse_spark/test_gemm_dispatch_replay.py b/test/registered/kernels/ops/muse_spark/test_gemm_dispatch_replay.py
+index 775227fe..7fee3b96 100644
+--- a/test/registered/kernels/ops/muse_spark/test_gemm_dispatch_replay.py
++++ b/test/registered/kernels/ops/muse_spark/test_gemm_dispatch_replay.py
+@@ -21,6 +21,8 @@ import importlib.util
+ import json
+ import os
+ 
++os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")  # these are the ROCm Muse Spark paths
++
+ os.environ.setdefault("SGLANG_USE_AITER", "1")
+ 
+ import pytest  # noqa: E402
+@@ -214,6 +216,10 @@ def test_aiter_linear_replay_matches_per_call_dispatch(env):
+           f" outputs not comparable): {len(env['nondet'])}")
+     for line in env["nondet"]:
+         print("NONDET " + line)
++    # v6 review A8: nondeterminism FAILS. The two-call torch.equal per row runs in _check (the
++    # per-call chain is invoked twice); a backend whose two identical calls differ bitwise is the
++    # forbidden timing-dependent class and may not hide behind backend-identity-only evidence.
++    assert not env["nondet"], "nondeterministic backend(s): " + "; ".join(env["nondet"][:10])
+     assert n_cases > 0
+     assert not failures, "\n".join(failures[:40]) + (f"\n... {len(failures)} failures" if len(failures) > 40 else "")
+ 
+@@ -239,6 +245,7 @@ def test_muse_dense_linear_replay_matches_dispatch(env):
+                 )
+     for line in env["nondet"]:
+         print("NONDET " + line)
++    assert not env["nondet"], "nondeterministic backend(s): " + "; ".join(env["nondet"][:10])  # A8: fail, never record-only
+     assert not failures, "\n".join(failures[:40])
+ 
+ 

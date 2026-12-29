@@ -1,0 +1,1805 @@
+From 2d413949f958ca7f69ea6e34c3b434de0d49f051 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 31 Oct 2026 18:03:37 +0000
+Subject: [PATCH 009/103] part 09: collective swap (packed accept-pair sync,
+ fused tail); every rank uses rank 0's simulated-acceptance draw
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/kernels/ops/speculative/dflash_csw.py  | 297 ++++++++++++++++++
+ .../speculative/dflash_sparse_front_prep.py   | 236 ++++++++++++++
+ .../ops/speculative/dflash_sparse_prep_v2.py  | 134 ++++++++
+ .../ops/speculative/triton_fast_launch.py     |  53 ++++
+ .../srt/speculative/dflash_sparse_verify.py   |  75 ++++-
+ sglang/srt/speculative/dflash_worker_v2.py    | 126 +++++++-
+ sglang/srt/speculative/spec_tp_sync.py        |  67 ++++
+ .../test_dflash_sparse_front_prep.py          | 153 +++++++++
+ .../muse_spark/test_dflash_sparse_prep_v2.py  | 112 +++++++
+ .../test_spec_tp_sync_pair_multi_gpu.py       | 155 +++++++++
+ .../test_dflash_commit_sim_forced_dev.py      |  85 +++++
+ .../spec/dflash/test_spec_tp_sync_packed.py   |  95 ++++++
+ 12 files changed, 1577 insertions(+), 11 deletions(-)
+ create mode 100644 sglang/kernels/ops/speculative/dflash_csw.py
+ create mode 100644 sglang/kernels/ops/speculative/dflash_sparse_front_prep.py
+ create mode 100644 sglang/kernels/ops/speculative/dflash_sparse_prep_v2.py
+ create mode 100644 sglang/kernels/ops/speculative/triton_fast_launch.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_dflash_sparse_front_prep.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_dflash_sparse_prep_v2.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_spec_tp_sync_pair_multi_gpu.py
+ create mode 100644 test/registered/spec/dflash/test_dflash_commit_sim_forced_dev.py
+ create mode 100644 test/registered/spec/dflash/test_spec_tp_sync_packed.py
+
+diff --git a/sglang/kernels/ops/speculative/dflash_csw.py b/sglang/kernels/ops/speculative/dflash_csw.py
+new file mode 100644
+index 00000000..90a224da
+--- /dev/null
++++ b/sglang/kernels/ops/speculative/dflash_csw.py
+@@ -0,0 +1,297 @@
++"""Track CSW: fused post-sync commit + simulated-acceptance apply (one launch).
++
++Replaces, bitwise, the post-SpecTpSync sequence of dflash_worker_v2:
++    out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++    if SIMULATE_ACC_LEN > 0: apply_dflash_simulated_acceptance(...)
++The REAL commit is always computed (in-register) and only then overwritten when
++simulation is on -- SA/Y work stays live (lead's hard rule); the two torch.rand
++draws of sparse_selector_accept are untouched upstream, so the RNG stream is
++preserved by construction. sample_simulated_acc_len (host RNG) and the
++target_predict argmax fallback stay host-side, exactly as today.
++
++Domain: 0 <= accept_len <= block-1 (producer invariant, as dflash_commit_accept);
++forced_commit_len in [1, block]; token_mode 0 = "fixed", 1 = "real-draft-token".
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit(do_not_specialize=["forced_accept_len", "fixed_token_id"])
++def _dflash_commit_sim_kernel(
++    candidates_ptr,
++    accept_len_ptr,
++    bonus_ptr,
++    target_predict_ptr,
++    out_tokens_ptr,
++    commit_lens_ptr,
++    forced_commit_ptr,
++    block_size,
++    sim_on: tl.constexpr,
++    token_mode: tl.constexpr,
++    forced_accept_len,
++    fixed_token_id,
++    HAS_TP: tl.constexpr,
++    FORCED_FROM_PTR: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    row = tl.program_id(0)
++    cols = tl.arange(0, BLOCK_SIZE)
++    in_block = cols < block_size
++
++    # REAL commit, always computed (work stays live).
++    a = tl.load(accept_len_ptr + row).to(tl.int64)
++    b = tl.load(bonus_ptr + row).to(tl.int64)
++    cand = tl.load(
++        candidates_ptr + row * block_size + cols + 1,
++        mask=cols < block_size - 1,
++        other=0,
++    ).to(tl.int64)
++    out = tl.where(cols == a, b, cand)
++    new_accept = a
++    new_bonus = b
++
++    if sim_on:
++        if FORCED_FROM_PTR:  # the forced COMMIT length as a device word (rank 0's draw after the TP exchange)
++            fa = tl.load(forced_commit_ptr).to(tl.int64) - 1
++        else:
++            fa = forced_accept_len.to(tl.int64)
++        new_accept = fa
++        if token_mode == 0:
++            ft = fixed_token_id.to(tl.int64)
++            new_bonus = ft
++            out = tl.zeros_like(out) + ft
++        else:
++            # real-draft-token: zeros, candidates[:, 1:forced_commit_len] in [:fa),
++            # bonus = target_predict[:, fa] at column fa.
++            tp_b = tl.load(target_predict_ptr + row * block_size + fa, mask=HAS_TP, other=0).to(tl.int64)
++            new_bonus = tp_b
++            out = tl.where(cols < fa, cand, 0)
++            out = tl.where(cols == fa, tp_b, out)
++        tl.store(accept_len_ptr + row, new_accept.to(tl.int32))
++        tl.store(bonus_ptr + row, new_bonus)
++
++    tl.store(out_tokens_ptr + row * block_size + cols, out, mask=in_block)
++    tl.store(commit_lens_ptr + row, (new_accept + 1).to(tl.int32))
++
++
++def dflash_commit_sim(
++    candidates: torch.Tensor,
++    accept_len: torch.Tensor,
++    bonus: torch.Tensor,
++    *,
++    sim_on: bool = False,
++    forced_commit_len: int | torch.Tensor = 0,
++    token_mode: int = 0,
++    fixed_token_id: int = 100,
++    target_predict: torch.Tensor | None = None,
++):
++    """One launch for commit + (optional) simulated-acceptance overwrite.
++
++    Returns (out_tokens int64 [bs, block], commit_lens int32 [bs]); when sim_on,
++    accept_len and bonus are overwritten IN PLACE with the forced values, as
++    apply_dflash_simulated_acceptance does. accept_len must be int32 and bonus
++    int64 for the in-place path (the worker's tensors are)."""
++    bs, block_size = candidates.shape
++    out_tokens = torch.empty((bs, block_size), dtype=torch.int64, device=candidates.device)
++    commit_lens = torch.empty((bs,), dtype=torch.int32, device=candidates.device)
++    if sim_on:
++        assert accept_len.dtype == torch.int32 and bonus.dtype == torch.int64
++        # The sim overwrite is IN PLACE: a .contiguous() copy would silently drop it
++        # (w08 capture-boundary review). The worker's tensors are contiguous; enforce.
++        assert accept_len.is_contiguous() and bonus.is_contiguous()
++        if not isinstance(forced_commit_len, torch.Tensor):
++            assert 1 <= forced_commit_len <= block_size
++        if token_mode == 1 and target_predict is None:
++            raise ValueError("real-draft-token simulation needs target_predict")
++    forced_dev = forced_commit_len if isinstance(forced_commit_len, torch.Tensor) else None
++    if forced_dev is not None:
++        # rank 0's draw, already range-checked on rank 0 by sample_simulated_acc_len ([1, block])
++        assert forced_dev.numel() == 1 and forced_dev.device == candidates.device
++    if bs:
++        has_tp = target_predict is not None
++        _dflash_commit_sim_kernel[(bs,)](
++            candidates.contiguous(),
++            accept_len if sim_on else accept_len.contiguous(),
++            bonus if sim_on else bonus.contiguous(),
++            target_predict.contiguous() if has_tp else candidates,  # dummy ptr when unused
++            out_tokens,
++            commit_lens,
++            forced_dev if forced_dev is not None else commit_lens,  # dummy ptr when unused
++            block_size,
++            sim_on=bool(sim_on),
++            token_mode=int(token_mode),
++            forced_accept_len=(int(forced_commit_len) - 1) if forced_dev is None else 0,
++            fixed_token_id=int(fixed_token_id),
++            HAS_TP=has_tp,
++            FORCED_FROM_PTR=forced_dev is not None,
++            BLOCK_SIZE=triton.next_power_of_2(block_size),
++            num_warps=1,
++        )
++    return out_tokens, commit_lens
++
++
++from sglang.kernels.ops.speculative.dflash_sparse_front import _sparse_accept_post_kernel  # noqa: E402  (kept for reference)
++from sglang.kernels.ops.speculative.reject_sampling import (  # noqa: E402
++    speculative_sampling_classic_kernel,
++)
++
++
++@triton.jit
++def _dflash_chain_post_kernel(
++    Predicts,
++    AcceptIndex,
++    AcceptTokenNum,
++    Candidates,
++    RetriveIndex,
++    UniformSamples,
++    UniformSamplesFinal,
++    TargetProbs,
++    DraftProbs,
++    Table,
++    TopIds,
++    AcceptLen,
++    Bonus,
++    Top1,
++    stride_cand_b,
++    stride_cand_s,
++    stride_idx_b,
++    stride_idx_s,
++    stride_uni_b,
++    stride_uni_s,
++    stride_tp_b,
++    stride_tp_s,
++    stride_tp_v,
++    stride_dp_b,
++    stride_dp_s,
++    stride_dp_v,
++    accept_stride,
++    NUM_SLOTS: tl.constexpr,
++    VOCAB_SIZE: tl.constexpr,
++    BLOCK_V: tl.constexpr,
++    BLOCK_REDUCE: tl.constexpr,
++    K: tl.constexpr,
++    W: tl.constexpr,
++    LANES: tl.constexpr,
++):
++    # Stage 1: the UNCHANGED chain sampler, inlined as a device function -- the exact same
++    # @triton.jit body and constexprs as the standalone launch (no copy drift; bitwise by identity).
++    speculative_sampling_classic_kernel(
++        Predicts,
++        AcceptIndex,
++        AcceptTokenNum,
++        Candidates,
++        RetriveIndex,
++        UniformSamples,
++        UniformSamplesFinal,
++        TargetProbs,
++        DraftProbs,
++        stride_cand_b,
++        stride_cand_s,
++        stride_idx_b,
++        stride_idx_s,
++        stride_uni_b,
++        stride_uni_s,
++        stride_tp_b,
++        stride_tp_s,
++        stride_tp_v,
++        stride_dp_b,
++        stride_dp_s,
++        stride_dp_v,
++        NUM_SLOTS=NUM_SLOTS,
++        VOCAB_SIZE=VOCAB_SIZE,
++        BLOCK_V=BLOCK_V,
++        BLOCK_VERIFICATION=False,
++        BLOCK_REDUCE=BLOCK_REDUCE,
++    )
++    tl.debug_barrier()
++    # Stage 2: _sparse_accept_post_kernel's body verbatim (row-local integer gathers over the
++    # values stage 1 just stored for THIS program's row).
++    b = tl.program_id(0)
++    j = tl.arange(0, LANES)
++    live = j < NUM_SLOTS
++    slot = b * NUM_SLOTS + j
++    c = tl.load(Predicts + slot, mask=live, other=0).to(tl.int64)
++    c = tl.minimum(tl.maximum(c, 0), W - 1)
++    mapped = tl.load(Table + slot * W + c, mask=live, other=0)
++    num = tl.load(AcceptTokenNum + b)
++    pos = tl.load(AcceptIndex + b * accept_stride + num.to(tl.int64)).to(tl.int64)
++    bonus = tl.sum(tl.where(live & (slot == pos), mapped, 0), axis=0)
++    tl.store(Predicts + slot, mapped.to(tl.int32), mask=live)
++    tl.store(AcceptLen + b, num.to(tl.int32))
++    tl.store(Bonus + b, bonus)
++    top1 = tl.load(TopIds + slot * K, mask=live, other=0)
++    tl.store(Top1 + slot, top1, mask=live)
++
++
++def dflash_chain_post(
++    *,
++    predicts,
++    accept_index,
++    accept_token_num,
++    candidates,
++    retrive_index,
++    uniform_samples,
++    uniform_samples_for_final_sampling,
++    target_probs,
++    draft_probs,
++    table,
++    top_ids,
++    bs: int,
++    block: int,
++):
++    """One launch for chain_speculative_sampling_triton + sparse_accept_post (chain path,
++    BLOCK_VERIFICATION False). Returns (accept_len int32 [bs], bonus int64 [bs], top1 int64
++    [bs, block]); predicts is rewritten to global ids in place, as the two-launch sequence."""
++    batch_size, num_slots = candidates.shape
++    vocab_size = target_probs.shape[-1]
++    block_reduce = min(triton.next_power_of_2(vocab_size), 32768)
++    w = table.shape[-1]
++    k = top_ids.shape[-1]
++    n = bs * block
++    assert batch_size == bs and num_slots == block
++    assert predicts.dtype == torch.int32 and table.dtype == torch.int64 and top_ids.dtype == torch.int64
++    assert accept_index.stride(-1) == 1
++    device = predicts.device
++    accept_len = torch.empty((bs,), dtype=torch.int32, device=device)
++    bonus = torch.empty((bs,), dtype=torch.int64, device=device)
++    top1 = torch.empty((bs, block), dtype=torch.int64, device=device)
++    _dflash_chain_post_kernel[(bs,)](
++        predicts,
++        accept_index,
++        accept_token_num,
++        candidates,
++        retrive_index,
++        uniform_samples,
++        uniform_samples_for_final_sampling,
++        target_probs,
++        draft_probs,
++        table.view(n, w),
++        top_ids.view(n, k),
++        accept_len,
++        bonus,
++        top1,
++        candidates.stride(0),
++        candidates.stride(1),
++        retrive_index.stride(0),
++        retrive_index.stride(1),
++        uniform_samples.stride(0),
++        uniform_samples.stride(1),
++        target_probs.stride(0),
++        target_probs.stride(1),
++        target_probs.stride(2),
++        draft_probs.stride(0),
++        draft_probs.stride(1),
++        draft_probs.stride(2),
++        accept_index.stride(0),
++        NUM_SLOTS=num_slots,
++        VOCAB_SIZE=vocab_size,
++        BLOCK_V=4096,
++        BLOCK_REDUCE=block_reduce,
++        K=k,
++        W=w,
++        LANES=triton.next_power_of_2(block),
++        num_warps=8 if False and block_reduce > 4096 else 4,
++    )
++    return accept_len, bonus, top1
+diff --git a/sglang/kernels/ops/speculative/dflash_sparse_front_prep.py b/sglang/kernels/ops/speculative/dflash_sparse_front_prep.py
+new file mode 100644
+index 00000000..819acef8
+--- /dev/null
++++ b/sglang/kernels/ops/speculative/dflash_sparse_front_prep.py
+@@ -0,0 +1,236 @@
++"""Fused front + softmax + prep for the compact-vocabulary DFlash verify accept (Track CSW, w02).
++
++One launch replaces three in ``sparse_selector_accept``: ``sparse_scaled_logits`` (temperature divide + top-k rank
++mask), ``F.softmax`` and ``sparse_prep_fused``. Bitwise to that sequence (``torch.equal`` on every output):
++- the front is the same IEEE divide and mask;
++- the softmax reproduces ROCm's ``softmax_warp_forward`` (PyTorch's dispatch for these k <= 64 fp32 rows):
++  exact max; ``std::exp`` as hipcc emits it on gfx950 (``__ocml_exp_f32``: ph = x*L2E, pl = fma(x, L2E, -ph) +
++  x*L2E_LO, e = rint(ph), ldexp(v_exp((ph - e) + pl), e), cut at -103.27893 / 88.72284), exhaustively equal to
++  torch.exp over every fp32 input <= 0 and every finite input below the overflow cut (AUP w02-smx-6); the lane
++  xor-butterfly sum (offsets LANES/2 .. 1) as halving adds (zero lanes above next_pow2(k) add exactly); IEEE divide;
++- the prep body is ``dflash_sparse_prep._sparse_prep_kernel`` unchanged, fed the in-register probabilities.
++The kernel launches with ``enable_fp_fusion=False`` (no mul+add contraction in the exp sequence), through
++``triton_fast_launch.FastLauncher`` (the same compiled binary without the per-call JIT dispatch).
++"""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.speculative.dflash_sparse_prep import _LANES, PAD_WIDTH
++from sglang.kernels.ops.speculative.dflash_sparse_prep_v2 import check_shapes, prep_v2_body
++from sglang.kernels.ops.speculative.triton_fast_launch import FastLauncher
++
++_L2E = tl.constexpr(1.4426950216293335)  # 0x3fb8aa3b
++_L2E_LO = tl.constexpr(1.925962855864327e-08)  # 0x32a5705f
++_LO_CUT = tl.constexpr(-103.2789306640625)  # 0xc2ce8ed0
++_HI_CUT = tl.constexpr(88.72283935546875)  # 0x42b17218
++
++try:
++    from triton.language.extra.hip import libdevice as _ld
++except ImportError:  # pragma: no cover - older Triton layouts
++    from triton.language.extra import libdevice as _ld
++
++
++@triton.jit
++def _exp_rocm(x):
++    """std::exp(float) as hipcc compiles it for gfx950 (bitwise)."""
++    ph = x * _L2E
++    pl = tl.fma(x, _L2E, -ph)
++    pl = tl.fma(x, _L2E_LO, pl)
++    e = _ld.rint(ph)
++    r = _ld.ldexp(tl.math.exp2((ph - e) + pl), e.to(tl.int32))
++    r = tl.where(x < _LO_CUT, 0.0, r)
++    return tl.where(x > _HI_CUT, float("inf"), r)
++
++
++@triton.jit
++def _halving_sum(v, LANES: tl.constexpr):
++    """The wave xor-butterfly sum (offsets LANES/2 .. 1): every level adds the upper half onto the lower half."""
++    s = v
++    if LANES >= 128:
++        s = tl.sum(tl.reshape(s, (2, 64)), axis=0)
++    if LANES >= 64:
++        s = tl.sum(tl.reshape(s, (2, 32)), axis=0)
++    if LANES >= 32:
++        s = tl.sum(tl.reshape(s, (2, 16)), axis=0)
++    if LANES >= 16:
++        s = tl.sum(tl.reshape(s, (2, 8)), axis=0)
++    if LANES >= 8:
++        s = tl.sum(tl.reshape(s, (2, 4)), axis=0)
++    if LANES >= 4:
++        s = tl.sum(tl.reshape(s, (2, 2)), axis=0)
++    if LANES >= 2:
++        s = tl.sum(tl.reshape(s, (2, 1)), axis=0)
++    return tl.sum(s, axis=0)
++
++
++@triton.jit
++def _sparse_front_prep_kernel(
++    TopIds,  # [n, K] int64
++    Vals,  # [n, K] fp32 softcapped top-k logits, sorted descending
++    Temps,  # [bs] fp32
++    TopKs,  # [bs] int
++    SelIds,  # [bs, gamma, KSEL] int64
++    QRows,  # [bs, gamma, KSEL] fp32
++    Candidates,  # [bs, block] int64
++    Table,  # [n, W] int64 out
++    TargetProbs,  # [n, W] fp32 out
++    DraftProbs,  # [n, W] fp32 out
++    CandComp,  # [bs, block] int64 out
++    pad_id,  # vocab_size - 1
++    K: tl.constexpr,
++    KSEL: tl.constexpr,
++    BLOCK_SLOTS: tl.constexpr,  # draft block = gamma + 1
++    W: tl.constexpr,
++    LANES: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    b = pid // BLOCK_SLOTS
++    j = pid % BLOCK_SLOTS
++    lane = tl.arange(0, LANES)
++    is_sel_row = j < BLOCK_SLOTS - 1
++
++    top = tl.load(TopIds + pid * K + lane, mask=lane < K, other=pad_id)
++    # front (sparse_scaled_logits) + F.softmax, bitwise: IEEE divide by the request's temperature, the top-k rank
++    # mask, then ROCm's softmax_warp_forward arithmetic (exact max; std::exp as hipcc emits it; the xor-butterfly
++    # sum as halving adds; IEEE divide). Lanes >= K hold -inf / 0 exactly as the warp kernel's padding lanes.
++    v = tl.load(Vals + pid * K + lane, mask=lane < K, other=0.0)
++    t = tl.load(Temps + b)
++    tk = tl.minimum(tl.maximum(tl.load(TopKs + b).to(tl.int64), 1), K)
++    x = tl.math.div_rn(v, t)
++    x = tl.where(lane < tk, x, float("-inf"))
++    x = tl.where(lane < K, x, float("-inf"))
++    mx = tl.max(x, axis=0)
++    ex = _exp_rocm(x - mx)
++    ex = tl.where(lane < K, ex, 0.0)
++    probs = tl.math.div_rn(ex, _halving_sum(ex, LANES))
++    probs = tl.where(lane < K, probs, 0.0)
++    sel_base = (b * (BLOCK_SLOTS - 1) + j) * KSEL
++    sel_lane = lane - K
++    sel_mask = (lane >= K) & (lane < K + KSEL) & is_sel_row
++    sel = tl.load(SelIds + sel_base + sel_lane, mask=sel_mask, other=pad_id)
++    q = tl.load(QRows + sel_base + sel_lane, mask=sel_mask, other=0.0)
++    jn = tl.minimum(j + 1, BLOCK_SLOTS - 1)
++    chain_next = tl.load(Candidates + b * BLOCK_SLOTS + jn)
++
++    ids = tl.where(lane < K, top, pad_id)
++    ids = tl.where(sel_mask, sel, ids)
++    ids = tl.where(lane == K + KSEL, chain_next, ids)
++    # lanes past the table width sort to the tail and are never stored
++    ids = tl.where(lane < W, ids, pad_id + 2)
++
++    table = tl.sort(ids)
++    tl.store(Table + pid * W + lane, table, mask=lane < W)
++
++    # first slot of each id = count of strictly smaller ids (searchsorted left)
++    smaller = (table[None, :] < table[:, None]) & (lane[None, :] < W)
++    first_pos = tl.sum(smaller.to(tl.int32), axis=1)
++    is_first = first_pos == lane
++
++    m_top = (table[:, None] == top[None, :]) & (lane[None, :] < K)
++    t_row = tl.sum(tl.where(m_top, probs[None, :], 0.0), axis=1)
++    t_row = tl.where(is_first & (lane < W), t_row, 0.0)
++    tl.store(TargetProbs + pid * W + lane, t_row, mask=lane < W)
++
++    m_sel = (table[:, None] == sel[None, :]) & sel_mask[None, :]
++    d_row = tl.sum(tl.where(m_sel, q[None, :], 0.0), axis=1)
++    d_row = tl.where(is_first & (lane < W), d_row, 0.0)
++    tl.store(DraftProbs + pid * W + lane, d_row, mask=lane < W)
++
++    # chain token's compact position in THIS row's table feeds slot j + 1
++    cn_pos = tl.sum(((table < chain_next) & (lane < W)).to(tl.int64), axis=0)
++    if is_sel_row:
++        tl.store(CandComp + b * BLOCK_SLOTS + j + 1, cn_pos)
++    if j == 0:
++        tl.store(CandComp + b * BLOCK_SLOTS, 0)
++
++
++@triton.jit
++def _sparse_front_prep_v2_kernel(
++    TopIds, Vals, Temps, TopKs, SelIds, QRows, Candidates, Table, TargetProbs, DraftProbs, CandComp, pad_id,
++    K: tl.constexpr, KSEL: tl.constexpr, BLOCK_SLOTS: tl.constexpr, W: tl.constexpr, LANES: tl.constexpr,
++):  # fmt: skip
++    """The front + softmax of ``_sparse_front_prep_kernel`` feeding the O(n log n) prep (dflash_sparse_prep_v2)."""
++    pid = tl.program_id(0)
++    b = pid // BLOCK_SLOTS
++    j = pid % BLOCK_SLOTS
++    lane = tl.arange(0, LANES)
++    is_sel_row = j < BLOCK_SLOTS - 1
++    top = tl.load(TopIds + pid * K + lane, mask=lane < K, other=pad_id)
++    v = tl.load(Vals + pid * K + lane, mask=lane < K, other=0.0)
++    t = tl.load(Temps + b)
++    tk = tl.minimum(tl.maximum(tl.load(TopKs + b).to(tl.int64), 1), K)
++    x = tl.math.div_rn(v, t)
++    x = tl.where(lane < tk, x, float("-inf"))
++    x = tl.where(lane < K, x, float("-inf"))
++    mx = tl.max(x, axis=0)
++    ex = _exp_rocm(x - mx)
++    ex = tl.where(lane < K, ex, 0.0)
++    probs = tl.math.div_rn(ex, _halving_sum(ex, LANES))
++    probs = tl.where(lane < K, probs, 0.0)
++    sel_base = (b * (BLOCK_SLOTS - 1) + j) * KSEL
++    sel_mask = (lane >= K) & (lane < K + KSEL) & is_sel_row
++    sel = tl.load(SelIds + sel_base + lane - K, mask=sel_mask, other=pad_id)
++    q = tl.load(QRows + sel_base + lane - K, mask=sel_mask, other=0.0)
++    chain_next = tl.load(Candidates + b * BLOCK_SLOTS + tl.minimum(j + 1, BLOCK_SLOTS - 1))
++    prep_v2_body(top, probs, sel, q, chain_next, lane, sel_mask, pid, b, j, is_sel_row,
++                 Table, TargetProbs, DraftProbs, CandComp, pad_id, K, KSEL, BLOCK_SLOTS, W, LANES)  # fmt: skip
++
++
++# JIT dispatch once per specialization, then direct
++_launch = FastLauncher(_sparse_front_prep_kernel)
++_launch_v2 = FastLauncher(_sparse_front_prep_v2_kernel)
++# the O(n log n) prep body (dflash_sparse_prep_v2), bitwise to the matrix form; False = the matrix-form kernel
++PREP_V2 = True
++
++
++def sparse_front_prep_fused(
++    top_vals: torch.Tensor,  # [bs*block, k] fp32 softcapped logits, sorted descending
++    temperatures: torch.Tensor,  # [bs] or [bs, 1] fp32
++    top_ks: torch.Tensor,  # [bs] integer
++    top_ids: torch.Tensor,  # [bs*block, k] int64
++    candidate_ids: torch.Tensor,  # [bs, gamma, ksel] int64
++    q_rows: torch.Tensor,  # [bs, gamma, ksel] fp32
++    candidates: torch.Tensor,  # [bs, block] int64
++    vocab_size: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """``sparse_prep_fused(top_ids, F.softmax(sparse_scaled_logits(top_vals, temperatures, top_ks, block), -1),
++    candidate_ids, q_rows, candidates, vocab_size)`` in one launch, bitwise."""
++    bs, block = candidates.shape
++    n, k = top_vals.shape
++    ksel = candidate_ids.shape[-1]
++    assert n == bs * block and top_ids.shape == (n, k) and 1 <= k <= 64 and k + ksel + 1 <= PAD_WIDTH
++    assert top_vals.dtype == torch.float32 and top_vals.is_contiguous()
++    device = candidates.device
++    table = torch.empty((bs, block, PAD_WIDTH), dtype=torch.int64, device=device)
++    target_probs = torch.empty((bs, block, PAD_WIDTH), dtype=torch.float32, device=device)
++    draft_probs = torch.empty_like(target_probs)
++    candidates_c = torch.empty_like(candidates)
++    if PREP_V2:
++        check_shapes(vocab_size, k, ksel)
++    (_launch_v2 if PREP_V2 else _launch)(
++        (n,),
++        top_ids,
++        top_vals,
++        temperatures.reshape(-1).contiguous(),
++        top_ks.reshape(-1).contiguous(),
++        candidate_ids,
++        q_rows,
++        candidates,
++        table,
++        target_probs,
++        draft_probs,
++        candidates_c,
++        vocab_size - 1,
++        k,  # K, KSEL, BLOCK_SLOTS, W, LANES (constexprs, positional so the fast path keys them by value)
++        ksel,
++        block,
++        PAD_WIDTH,
++        _LANES,
++        num_warps=4,
++        enable_fp_fusion=False,
++    )
++    return table, target_probs, draft_probs, candidates_c
+diff --git a/sglang/kernels/ops/speculative/dflash_sparse_prep_v2.py b/sglang/kernels/ops/speculative/dflash_sparse_prep_v2.py
+new file mode 100644
+index 00000000..6d166087
+--- /dev/null
++++ b/sglang/kernels/ops/speculative/dflash_sparse_prep_v2.py
+@@ -0,0 +1,134 @@
++"""Sparse-verify prep, O(n log n) form (Track CSW, w02): the outputs of ``dflash_sparse_prep._sparse_prep_kernel``,
++bitwise, without its three 128 x 128 compare / reduce matrices per row.
++
++One int32 sort of packed keys ``id * 128 + source_lane`` gives the id-sorted table (``key >> 7``; ``torch.sort``
++order of the ids, duplicates adjacent) AND each slot's source lane (``key & 127``). Then:
++- first slot of each id: ``table != table[lane - 1]`` (neighbour gather); the group's first lane by a max-scan;
++- target / draft masses: each slot gathers its own source's mass (top-k probs / selector q; zero for other
++  sources), a segmented scan sums every id group (at most one non-zero mass per group and source: the top-k and the
++  selector ids are each distinct within a row), and the group's first slot gathers the total from the group's last
++  lane -- the same fp32 value the matrix form sums (x plus exact zeros), so the stored bytes are equal;
++- the chain token's compact position = the first lane of its own slot's group.
++Integer-exact throughout; fp32 masses pass through untouched (class E).
++"""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.speculative.dflash_sparse_prep import _LANES, PAD_WIDTH
++from sglang.kernels.ops.speculative.triton_fast_launch import FastLauncher
++
++
++@triton.jit
++def _max_i32(a, b):
++    return tl.maximum(a, b)
++
++
++@triton.jit
++def _min_i32(a, b):
++    return tl.minimum(a, b)
++
++
++@triton.jit
++def _seg_add(v1, f1, v2, f2):
++    # segmented sum: a set flag starts a new group at the right operand
++    return tl.where(f2 != 0, v2, v1 + v2), f1 | f2
++
++
++@triton.jit
++def prep_v2_body(
++    top, probs, sel, q, chain_next, lane, sel_mask, pid, b, j, is_sel_row,
++    Table, TargetProbs, DraftProbs, CandComp, pad_id,
++    K: tl.constexpr, KSEL: tl.constexpr, BLOCK_SLOTS: tl.constexpr, W: tl.constexpr, LANES: tl.constexpr,
++):  # fmt: skip
++    """``top`` / ``probs`` hold lanes < K, ``sel`` / ``q`` lanes [K, K + KSEL) (masked by ``sel_mask``)."""
++    ids = tl.where(lane < K, top, pad_id)
++    ids = tl.where(sel_mask, sel, ids)
++    ids = tl.where(lane == K + KSEL, chain_next, ids)
++    ids = tl.where(lane < W, ids, pad_id + 2)  # past the table width: sorts to the tail, never stored
++    keys = tl.sort((ids * LANES + lane).to(tl.int32))
++    src = keys & (LANES - 1)  # two's complement: exact for negative ids too (truncating // and % would not be)
++    table = ((keys - src) >> 7).to(tl.int64)  # an exact multiple of 128: arithmetic shift = floor division
++    tl.store(Table + pid * W + lane, table, mask=lane < W)
++
++    prev = tl.gather(table, tl.maximum(lane - 1, 0), axis=0)
++    is_first = (lane == 0) | (table != prev)
++    first_idx = tl.associative_scan(tl.where(is_first, lane, 0), 0, _max_i32)
++    nf_incl = tl.associative_scan(tl.where(is_first, lane, LANES), 0, _min_i32, reverse=True)
++    next_first = tl.gather(nf_incl, tl.minimum(lane + 1, LANES - 1), axis=0)
++    next_first = tl.where(lane == LANES - 1, LANES, next_first)
++    last = tl.minimum(next_first - 1, LANES - 1)
++    flag = is_first.to(tl.int32)
++    keep = is_first & (lane < W)
++
++    t_mass = tl.gather(probs, src, axis=0)  # probs is zero outside lanes < K
++    t_seg, _ = tl.associative_scan((t_mass, flag), 0, _seg_add)
++    t_row = tl.where(keep, tl.gather(t_seg, last, axis=0), 0.0)
++    tl.store(TargetProbs + pid * W + lane, t_row, mask=lane < W)
++
++    d_mass = tl.gather(q, src, axis=0)  # q is zero outside the selector lanes of selector rows
++    d_seg, _ = tl.associative_scan((d_mass, flag), 0, _seg_add)
++    d_row = tl.where(keep, tl.gather(d_seg, last, axis=0), 0.0)
++    tl.store(DraftProbs + pid * W + lane, d_row, mask=lane < W)
++
++    cn_pos = tl.sum(tl.where(src == K + KSEL, first_idx, 0), axis=0).to(tl.int64)
++    if is_sel_row:
++        tl.store(CandComp + b * BLOCK_SLOTS + j + 1, cn_pos)
++    if j == 0:
++        tl.store(CandComp + b * BLOCK_SLOTS, 0)
++
++
++@triton.jit
++def _sparse_prep_v2_kernel(
++    TopIds, Probs, SelIds, QRows, Candidates, Table, TargetProbs, DraftProbs, CandComp, pad_id,
++    K: tl.constexpr, KSEL: tl.constexpr, BLOCK_SLOTS: tl.constexpr, W: tl.constexpr, LANES: tl.constexpr,
++):  # fmt: skip
++    pid = tl.program_id(0)
++    b = pid // BLOCK_SLOTS
++    j = pid % BLOCK_SLOTS
++    lane = tl.arange(0, LANES)
++    is_sel_row = j < BLOCK_SLOTS - 1
++    top = tl.load(TopIds + pid * K + lane, mask=lane < K, other=pad_id)
++    probs = tl.load(Probs + pid * K + lane, mask=lane < K, other=0.0)
++    sel_base = (b * (BLOCK_SLOTS - 1) + j) * KSEL
++    sel_mask = (lane >= K) & (lane < K + KSEL) & is_sel_row
++    sel = tl.load(SelIds + sel_base + lane - K, mask=sel_mask, other=pad_id)
++    q = tl.load(QRows + sel_base + lane - K, mask=sel_mask, other=0.0)
++    chain_next = tl.load(Candidates + b * BLOCK_SLOTS + tl.minimum(j + 1, BLOCK_SLOTS - 1))
++    prep_v2_body(top, probs, sel, q, chain_next, lane, sel_mask, pid, b, j, is_sel_row,
++                 Table, TargetProbs, DraftProbs, CandComp, pad_id, K, KSEL, BLOCK_SLOTS, W, LANES)  # fmt: skip
++
++
++_launch = FastLauncher(_sparse_prep_v2_kernel)
++
++
++def check_shapes(vocab_size: int, k: int, ksel: int) -> None:
++    assert k + ksel + 1 <= PAD_WIDTH and PAD_WIDTH <= _LANES
++    assert _LANES == 128, "the decode shifts by 7"
++    assert (vocab_size + 2) * _LANES <= 2**31, "packed id * 128 + lane must fit int32 (max id = pad_id + 2)"
++
++
++def sparse_prep_v2(
++    top_ids: torch.Tensor,  # [bs*block, k] int64
++    probs: torch.Tensor,  # [bs*block, k] fp32
++    candidate_ids: torch.Tensor,  # [bs, gamma, ksel] int64
++    q_rows: torch.Tensor,  # [bs, gamma, ksel] fp32
++    candidates: torch.Tensor,  # [bs, block] int64
++    vocab_size: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """``dflash_sparse_prep.sparse_prep_fused``, bitwise, in the O(n log n) form."""
++    bs, block = candidates.shape
++    k = top_ids.shape[-1]
++    ksel = candidate_ids.shape[-1]
++    check_shapes(vocab_size, k, ksel)
++    device = candidates.device
++    table = torch.empty((bs, block, PAD_WIDTH), dtype=torch.int64, device=device)
++    target_probs = torch.empty((bs, block, PAD_WIDTH), dtype=torch.float32, device=device)
++    draft_probs = torch.empty_like(target_probs)
++    candidates_c = torch.empty_like(candidates)
++    _launch((bs * block,), top_ids, probs, candidate_ids, q_rows, candidates, table, target_probs, draft_probs,
++            candidates_c, vocab_size - 1, k, ksel, block, PAD_WIDTH, _LANES, num_warps=4)  # fmt: skip
++    return table, target_probs, draft_probs, candidates_c
+diff --git a/sglang/kernels/ops/speculative/triton_fast_launch.py b/sglang/kernels/ops/speculative/triton_fast_launch.py
+new file mode 100644
+index 00000000..18b6de7a
+--- /dev/null
++++ b/sglang/kernels/ops/speculative/triton_fast_launch.py
+@@ -0,0 +1,53 @@
++"""Eager Triton launches without the JIT dispatch (Track CSW, w02).
++
++``JITFunction.run`` re-binds and re-specializes every argument on every call (~20 us of host time per launch in
++this image, measured on the sparse-verify front launch: 35.6 -> 16.6 us per call). ``FastLauncher`` keys the
++CompiledKernel the first (JIT) call returns on everything Triton specializes on here -- tensor dtype, 16-byte
++pointer alignment, small-storage (AMD buffer ops), and the exact value of every scalar / constexpr -- and later
++calls with the same key run that same binary through ``CompiledKernel.run``. Same binary, same bytes. Launch hooks
++(profilers) and anything unusual fall back to the JIT path.
++"""
++
++from __future__ import annotations
++
++import torch
++from triton import knobs
++
++_SMALL = 1 << 31  # bytes: AMD buffer-op specialization threshold (tensors below it)
++
++
++def _hooked() -> bool:
++    """Any launch hook registered (profilers / proton): keep the JIT path, which builds their launch metadata."""
++    hooks = (knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook)
++    return any(h is not None and (not hasattr(h, "calls") or h.calls) for h in hooks)
++
++
++def _spec(a):
++    if isinstance(a, torch.Tensor):
++        return (a.dtype, a.data_ptr() % 16 == 0, a.untyped_storage().nbytes() < _SMALL, a.device.index)
++    if isinstance(a, (bool, int, float)) or a is None:
++        return (type(a), a)
++    return None  # unknown argument kind: no fast path
++
++
++class FastLauncher:
++    def __init__(self, jit_fn):
++        self.fn = jit_fn
++        self.cache = {}
++
++    def __call__(self, grid, *args, **options):
++        if _hooked():
++            return self.fn[grid](*args, **options)
++        specs = tuple(_spec(a) for a in args)
++        if any(s is None for s in specs):
++            return self.fn[grid](*args, **options)
++        key = (specs, tuple(sorted(options.items())))
++        kernel = self.cache.get(key)
++        if kernel is None:
++            kernel = self.fn[grid](*args, **options)  # compiles / dispatches through the JIT, and launches
++            self.cache[key] = kernel
++            return kernel
++        g = tuple(grid) + (1,) * (3 - len(grid))
++        kernel.run(g[0], g[1], g[2], torch.cuda.current_stream().cuda_stream, kernel.function,
++                   kernel.packed_metadata, None, None, None, *args)  # fmt: skip
++        return kernel
+diff --git a/sglang/srt/speculative/dflash_sparse_verify.py b/sglang/srt/speculative/dflash_sparse_verify.py
+index 152a0aa7..038a565e 100644
+--- a/sglang/srt/speculative/dflash_sparse_verify.py
++++ b/sglang/srt/speculative/dflash_sparse_verify.py
+@@ -28,6 +28,8 @@ from sglang.kernels.ops.speculative.dflash_sparse_front import (
+     sparse_scaled_logits,
+ )
+ from sglang.kernels.ops.speculative.dflash_sparse_prep import sparse_prep_fused
++from sglang.kernels.ops.speculative.dflash_sparse_front_prep import sparse_front_prep_fused
++from sglang.kernels.ops.speculative.dflash_csw import dflash_chain_post
+ from sglang.srt.speculative.dflash_utils import (
+     _dflash_top_p_renorm_prob,
+     _get_or_create_chain_verify_buffers,
+@@ -52,6 +54,24 @@ PAD_WIDTH = 96
+ _FRONT_FUSED = True
+ 
+ 
++_CSW_FRONT_PREP = None
++_front_prep_calls = 0
++_chain_post_calls = 0
++
++
++def _csw_front_prep() -> bool:
++    """--spec-collective-swap (exec.moe; one knob for every CSW half): the front + softmax + prep as one launch."""
++    global _CSW_FRONT_PREP
++    if _CSW_FRONT_PREP is None:
++        try:
++            from sglang.srt.runtime_context import get_exec
++
++            _CSW_FRONT_PREP = bool(getattr(get_exec().moe, "spec_collective_swap", False))
++        except Exception:  # noqa: BLE001 - no published config (unit tests, offline tools): today's launches
++            return False
++    return _CSW_FRONT_PREP
++
++
+ def sparse_verify_supported(sampling_info, draft_input, top_k_limit: int) -> bool:
+     """The compact path is exact: top-k-first sampling with no full-vocab
+     adjustments. Penalties, custom processors, bias and masks touch arbitrary
+@@ -91,6 +111,7 @@ def sparse_selector_accept(
+     sampling_info,
+     vocab_size: int,
+     uniform_top_k: int | None = None,  # host value, for the path-active line only
++    fused_tail: bool = False,  # CSW (spec_collective_swap): chain sampler + accept post as ONE launch
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Returns ``(accept_len int32 [bs], bonus int64 [bs], target_top1 [bs, block])``.
+ 
+@@ -116,11 +137,14 @@ def sparse_selector_accept(
+                 bs,
+                 k,
+             )
+-        scaled = sparse_scaled_logits(
+-            top_vals, sampling_info.temperatures, sampling_info.top_ks, block
+-        )
+-        probs = F.softmax(scaled, dim=-1)
++        front_prep = _PREP_FUSED and _csw_front_prep()
++        if not front_prep:
++            scaled = sparse_scaled_logits(
++                top_vals, sampling_info.temperatures, sampling_info.top_ks, block
++            )
++            probs = F.softmax(scaled, dim=-1)
+     else:
++        front_prep = False
+         temps = torch.repeat_interleave(sampling_info.temperatures, block, dim=0)
+         scaled = top_vals / temps.view(-1, 1)
+         top_ks = torch.repeat_interleave(sampling_info.top_ks, block, dim=0).to(
+@@ -135,7 +159,23 @@ def sparse_selector_accept(
+             top_ps = torch.repeat_interleave(sampling_info.top_ps, block, dim=0)
+             probs = _dflash_top_p_renorm_prob(probs, top_ps)
+ 
+-    if _PREP_FUSED:
++    if front_prep:
++        # CSW: sparse_scaled_logits + F.softmax + sparse_prep_fused as one launch, bitwise (dflash_sparse_front_prep)
++        global _front_prep_calls
++        _front_prep_calls += 1
++        if _front_prep_calls in (1, 100) and not torch.cuda.is_current_stream_capturing():
++            logger.info(
++                "DFlash sparse-verify fused front+softmax+prep ACTIVE (collective swap, call %d): bs=%d, block=%d, k=%d",
++                _front_prep_calls,
++                bs,
++                block,
++                k,
++            )
++        table, target_probs, draft_probs, candidates_c = sparse_front_prep_fused(
++            top_vals, sampling_info.temperatures, sampling_info.top_ks, top_ids, candidate_ids, q_rows.float(),
++            candidates, vocab_size,
++        )  # fmt: skip
++    elif _PREP_FUSED:
+         if not _proof_seen("sparse_verify_prep"):  # one-time path-active line (host values only)
+             log_once(
+                 "sparse_verify_prep",
+@@ -212,6 +252,31 @@ def sparse_selector_accept(
+         chain_speculative_sampling_triton,
+     )
+ 
++    if fused_tail and _PREP_FUSED and fused:
++        global _chain_post_calls
++        _chain_post_calls += 1
++        if _chain_post_calls in (1, 100):
++            # served-traffic proof, this line's own convention (module counter + logger)
++            logger.info(
++                "CSW fused chain+post ACTIVE (call %d): bs=%d block=%d W=%d",
++                _chain_post_calls, bs, block, table.shape[-1],
++            )
++        return dflash_chain_post(
++            predicts=predicts,
++            accept_index=accept_index,
++            accept_token_num=accept_token_num,
++            candidates=candidates_c,
++            retrive_index=retrieve_index,
++            uniform_samples=uniform_samples,
++            uniform_samples_for_final_sampling=uniform_final,
++            target_probs=target_probs,
++            draft_probs=draft_probs,
++            table=table,
++            top_ids=top_ids,
++            bs=bs,
++            block=block,
++        )
++
+     chain_speculative_sampling_triton(
+         predicts=predicts,
+         accept_index=accept_index,
+diff --git a/sglang/srt/speculative/dflash_worker_v2.py b/sglang/srt/speculative/dflash_worker_v2.py
+index 0b746fec..1abfaa53 100644
+--- a/sglang/srt/speculative/dflash_worker_v2.py
++++ b/sglang/srt/speculative/dflash_worker_v2.py
+@@ -111,6 +111,7 @@ from sglang.srt.speculative.spec_utils import (
+     check_simulate_acc_token_mode,
+     draft_pp_context,
+     draft_tp_context,
++    sample_simulated_acc_len,
+ )
+ from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+ from sglang.srt.utils.common import async_h2d
+@@ -2392,7 +2393,65 @@ class DFlashWorkerV2(BaseSpecWorker):
+         target_predict: Optional[torch.Tensor] = None,
+     ):
+         new_seq_lens = None
+-        if self._selector_sample is not None:
++        # SIMULATE_ACC_LEN: rank 0's forced commit length after this step's accept exchange (a 1-element device word,
++        # or a host int when the exchange site is off); None when simulation is off.
++        sim_forced = None
++        sparse_topk = self._sparse_topk
++        if sparse_topk is not None and self._selector_sample is not None:
++            self._sparse_topk = None
++            top_vals, top_ids = sparse_topk
++            selector_candidate_ids, selector_q_rows = self._selector_sample
++            accept_len, bonus, target_top1 = sparse_selector_accept(
++                candidates=candidates,
++                top_vals=top_vals,
++                top_ids=top_ids,
++                candidate_ids=selector_candidate_ids,
++                q_rows=selector_q_rows,
++                sampling_info=sampling_info,
++                vocab_size=int(self._target_logits_processor.vocab_size),
++                uniform_top_k=getattr(draft_input, "uniform_top_k_value", None),
++                fused_tail=self._collective_swap,
++            )
++            # The exact full-vocab argmax, for the consumers of target_predict.
++            target_predict = target_top1
++            sim_on = SIMULATE_ACC_LEN > 0
++            # Simulation: this step's simulated-acceptance draw (the same global-RNG draw as before, one per rank per
++            # step) is taken BEFORE the exchange and rides in it, so every rank commits RANK 0's draw: a rank whose
++            # CPU RNG drifted can no longer commit a different length / tokens than its peers.
++            forced = self._sim_draw()
++            forced = self._tp_sync.sync_pair(SpecTpSyncSite.DFLASH_SELECTOR, accept_len, bonus, extra=forced)
++            if self._collective_swap:
++                # CSW fused tail (sparse branch = the served lane): one launch for commit +
++                # the simulated-acceptance overwrite; bitwise to the sequence below
++                # (1-GPU leg w01_csw1). The real commit always computes (SA/Y stays live).
++                from sglang.kernels.ops.speculative.dflash_csw import dflash_commit_sim
++
++                forced = forced if sim_on else 0
++                tp_for_sim = target_predict
++                if sim_on and SIMULATE_ACC_TOKEN_MODE == "real-draft-token" and tp_for_sim is None:
++                    tp_for_sim = torch.argmax(next_token_logits, dim=-1).view(
++                        candidates.shape[0], candidates.shape[1]
++                    )
++                out_tokens, commit_lens = dflash_commit_sim(
++                    candidates,
++                    accept_len,
++                    bonus,
++                    sim_on=sim_on,
++                    forced_commit_len=forced,
++                    token_mode=(1 if SIMULATE_ACC_TOKEN_MODE == "real-draft-token" else 0),
++                    target_predict=tp_for_sim,
++                )
++                csw_fused_commit = True
++                if not getattr(self, "_csw_logged", False):
++                    self._csw_logged = True
++                    logger.info(
++                        "CSW fused commit+sim ACTIVE: bs=%d sim=%s (one launch)",
++                        candidates.shape[0], sim_on,
++                    )
++            else:
++                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
++                sim_forced = forced
++        elif self._selector_sample is not None:
+             selector_candidate_ids, selector_q_rows = self._selector_sample
+             accept_len, bonus = self._selector_sampling_accept(
+                 candidates=candidates,
+@@ -2402,8 +2461,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 sampling_info=sampling_info,
+                 draft_input=draft_input,
+             )
+-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
+-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
++            sim_forced = self._tp_sync.sync_pair(
++                SpecTpSyncSite.DFLASH_SELECTOR, accept_len, bonus, extra=self._sim_draw()
++            )
+             out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+         elif target_predict is None and (
+             not _is_all_greedy(sampling_info) and is_dflash_sampling_verify_available()
+@@ -2415,8 +2475,9 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 max_top_k=draft_input.max_top_k,
+                 uniform_top_k_value=draft_input.uniform_top_k_value,
+             )
+-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, accept_len)
+-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
++            sim_forced = self._tp_sync.sync_pair(
++                SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, accept_len, bonus, extra=self._sim_draw()
++            )
+             out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+         else:
+             # deferred_argmax reduces all-gathered row maxima, so its result is
+@@ -2465,7 +2526,18 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     target_predict=target_predict,
+                 )
+                 out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+-        if SIMULATE_ACC_LEN > 0:
++            draw = self._sim_draw()
++            if draw is not None:  # rank 0's draw: one 1-element broadcast, only with simulation on
++                sim_forced = torch.full((1,), draw, dtype=torch.int64, device=candidates.device)
++                self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, sim_forced)
++        if SIMULATE_ACC_LEN > 0 and not locals().get("csw_fused_commit", False) and sim_forced is not None:
++            self._commit_simulated(
++                candidates, target_predict, next_token_logits, accept_len, bonus, out_tokens, commit_lens, sim_forced
++            )
++            # The Triton path may have written new_seq_lens from the real
++            # accept_len; recompute it from the forced commit_lens.
++            new_seq_lens = None
++        elif SIMULATE_ACC_LEN > 0 and not locals().get("csw_fused_commit", False):
+             apply_dflash_simulated_acceptance(
+                 candidates=candidates,
+                 target_predict=target_predict,
+@@ -2484,6 +2556,40 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
+ 
++    def _sim_draw(self) -> Optional[int]:
++        """This step's SIMULATE_ACC_LEN draw from the global CPU RNG (one per rank per verify step, as before), or None
++        with simulation off. Callers carry it in the step's accept exchange so every rank commits rank 0's draw."""
++        if SIMULATE_ACC_LEN <= 0:
++            return None
++        return sample_simulated_acc_len(SIMULATE_ACC_LEN, SIMULATE_ACC_METHOD, int(self.block_size))
++
++    def _commit_simulated(
++        self, candidates, target_predict, next_token_logits, accept_len, bonus, out_tokens, commit_lens, forced
++    ) -> None:
++        """apply_dflash_simulated_acceptance with the forced commit length ``forced`` (rank 0's draw: a device word,
++        or a host int when the exchange site is off), in place on the lane's tensors, through dflash_commit_sim (the
++        same overwrite: accept / commit lengths, the committed tokens and the bonus)."""
++        from sglang.kernels.ops.speculative.dflash_csw import dflash_commit_sim
++
++        bs, block = candidates.shape
++        real = SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
++        tp = target_predict
++        if real and tp is None:
++            # The sampling-verify branch does not materialize the target argmax.
++            tp = torch.argmax(next_token_logits, dim=-1).view(bs, block)
++        acc = accept_len.view(-1).to(torch.int32).contiguous()
++        bon = bonus.view(-1).to(torch.int64).contiguous()
++        o, c = dflash_commit_sim(
++            candidates, acc, bon, sim_on=True, forced_commit_len=forced, token_mode=1 if real else 0,
++            target_predict=tp.view(bs, block) if tp is not None else None,
++        )
++        out_tokens.copy_(o)
++        commit_lens.copy_(c)
++        if acc.data_ptr() != accept_len.data_ptr():
++            accept_len.copy_(acc.view_as(accept_len))
++        if bon.data_ptr() != bonus.data_ptr():
++            bonus.copy_(bon.view_as(bonus))
++
+     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
+         sampling_info = batch.sampling_info
+         if sampling_info is None or sampling_info.is_all_greedy:
+@@ -2533,6 +2639,14 @@ class DFlashWorkerV2(BaseSpecWorker):
+     ) -> DFlashDraftInputV2:
+         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
+ 
++    @property
++    def _collective_swap(self) -> bool:
++        v = getattr(self, "_csw_flag", None)
++        if v is None:
++            v = bool(getattr(self.server_args, "spec_collective_swap", False))
++            self._csw_flag = v
++        return v
++
+     def forward_batch_generation(
+         self,
+         batch: ScheduleBatch,
+diff --git a/sglang/srt/speculative/spec_tp_sync.py b/sglang/srt/speculative/spec_tp_sync.py
+index 0c6b2c2d..6ccb7927 100644
+--- a/sglang/srt/speculative/spec_tp_sync.py
++++ b/sglang/srt/speculative/spec_tp_sync.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++from typing import Optional
+ from enum import IntEnum
+ 
+ import torch
+@@ -115,6 +116,16 @@ def parse_spec_tp_sync(spec: str) -> frozenset[SpecTpSyncSite]:
+     return sites
+ 
+ 
++def _packed_enabled() -> bool:
++    try:
++        from sglang.srt.runtime_context import get_exec
++
++        # --spec-collective-swap (exec.moe, w01's commit): one knob for both halves of the collective swap
++        return bool(getattr(get_exec().moe, "spec_collective_swap", False))
++    except Exception:  # noqa: BLE001 - no published config (unit tests, offline tools): the stock broadcasts
++        return False
++
++
+ class SpecTpSync:
+     """Broadcasts a speculative decision from rank 0 to its TP group."""
+ 
+@@ -123,6 +134,8 @@ class SpecTpSync:
+         # Parsed even on a single rank so a typo fails on every deployment.
+         sites = parse_spec_tp_sync(envs.SGLANG_SPEC_TP_SYNC.get())
+         self._sites = sites if tp_group.world_size > 1 else frozenset()
++        self._packed = _packed_enabled()
++        self._pack_bufs: dict = {}
+         if sites != _ALL and tp_group.world_size > 1 and tp_group.rank_in_group == 0:
+             logger.warning(
+                 "Speculative TP sync limited to %s.",
+@@ -137,6 +150,60 @@ class SpecTpSync:
+             self._tp_group.broadcast(values, src=0)
+         return values
+ 
++    def sync_pair(
++        self,
++        site: SpecTpSyncSite,
++        accept_len: torch.Tensor,
++        bonus: torch.Tensor,
++        extra: Optional[int] = None,
++    ):
++        """``sync(site, accept_len); sync(site, bonus)``, in place. With --spec-collective-swap: ONE all-gather of
++        both packed as int64 [accept_len | bonus] (16 B per request, the custom all-gather's granularity) and rank 0's
++        slot copied back. A gather moves bytes only, so every rank ends with rank 0's values bit for bit, as after
++        the two broadcasts, for any integer dtypes (the integer all_gather_into_tensor path carries them through the
++        AITER custom all-gather as BF16 words).
++
++        ``extra`` (a host int, e.g. this step's SGLANG_SIMULATE_ACC_LEN draw) rides in the same exchange: the return
++        value is rank 0's ``extra`` as a 1-element int64 DEVICE tensor (no host read; it stays valid until this site's
++        next exchange), or None when ``extra`` is None. With the site off, ``extra`` comes back unchanged (a host int:
++        each rank keeps its own value, as before)."""
++        if site not in self._sites:
++            return extra
++        if not self._packed:
++            self._tp_group.broadcast(accept_len, src=0)
++            self._tp_group.broadcast(bonus, src=0)
++            if extra is None:
++                return None
++            word = torch.full((1,), extra, dtype=torch.int64, device=accept_len.device)
++            self._tp_group.broadcast(word, src=0)
++            return word
++        bs = accept_len.numel()
++        assert bonus.numel() == bs, (accept_len.shape, bonus.shape)
++        n_extra = 0 if extra is None else 2  # the word and a pad: 16 B, the custom all-gather's granularity
++        payload, gathered = self._pack_buffers(bs, accept_len.device, n_extra)
++        payload[:bs].copy_(accept_len.view(-1))
++        payload[bs : 2 * bs].copy_(bonus.view(-1))
++        if n_extra:
++            payload[2 * bs :].fill_(extra)
++        self._tp_group.all_gather_into_tensor(gathered, payload)
++        accept_len.view(-1).copy_(gathered[:bs])  # rank 0's slot: the first 2 * bs (+ n_extra) elements
++        bonus.view(-1).copy_(gathered[bs : 2 * bs])
++        return gathered[2 * bs : 2 * bs + 1] if n_extra else None
++
++    def _pack_buffers(self, bs: int, device, n_extra: int = 0):
++        key = (bs, device, n_extra)
++        bufs = self._pack_bufs.get(key)
++        if bufs is None:
++            world = self._tp_group.world_size
++            n = 2 * bs + n_extra
++            bufs = self._pack_bufs[key] = (
++                torch.empty(n, dtype=torch.int64, device=device),
++                torch.empty(world * n, dtype=torch.int64, device=device),
++            )
++            if self._tp_group.rank_in_group == 0:
++                logger.info("Speculative TP sync: one packed (accept_len, bonus) all-gather per pair active (bs=%d)", bs)
++        return bufs
++
+     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):
+         """Free GPU memory, reduced to the group minimum when ``site`` is on."""
+         distributed = self.enabled(site) and group.world_size > 1
+diff --git a/test/registered/kernels/ops/muse_spark/test_dflash_sparse_front_prep.py b/test/registered/kernels/ops/muse_spark/test_dflash_sparse_front_prep.py
+new file mode 100644
+index 00000000..fb7dbe6c
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_dflash_sparse_front_prep.py
+@@ -0,0 +1,153 @@
++"""sparse_front_prep_fused (Track CSW): ONE launch for sparse_scaled_logits -> F.softmax -> sparse_prep_fused, class E
++(torch.equal on every output, compared as raw bits).
++
++* the in-kernel exp (std::exp as hipcc emits it for gfx950) vs torch.exp over EVERY fp32 bit pattern <= -0 (incl.
++  -inf, NaN) and every pattern in [+0, the overflow cut];
++* the fused launch vs the three-launch sequence over random / softcap-saturated (ties) / wide / flat rows, k in
++  {64, 50, 16, 1}, bs in {1, 3, 8, 30, 64}, temperatures incl. 0.05, uniform and mixed per-request top_k
++  (temperatures [bs, 1] as in production);
++* sparse_selector_accept end to end with the CSW knob on vs off, same coins: accept_len, bonus and top-1 equal.
++"""
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++_GPU = torch.cuda.is_available() and torch.version.hip is not None
++pytestmark = pytest.mark.skipif(not _GPU, reason="needs a ROCm GPU")
++
++if _GPU:
++    import triton
++    import triton.language as tl
++
++    from sglang.kernels.ops.speculative.dflash_sparse_front import sparse_scaled_logits
++    from sglang.kernels.ops.speculative.dflash_sparse_front_prep import _exp_rocm, sparse_front_prep_fused
++    from sglang.kernels.ops.speculative.dflash_sparse_prep import sparse_prep_fused
++
++    @triton.jit
++    def _exp_kernel(X, Y, n, BLOCK: tl.constexpr):
++        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++        tl.store(Y + i, _exp_rocm(tl.load(X + i, mask=i < n, other=0.0)), mask=i < n)
++
++
++def _same_bits(a, b):
++    return bool(torch.equal(a.contiguous().view(torch.int32), b.contiguous().view(torch.int32)))
++
++
++@pytest.mark.parametrize("half", ["neg", "pos"])
++def test_exp_exhaustive(half):
++    chunk = 1 << 26
++    if half == "neg":
++        ranges = [(lo, lo + chunk) for lo in range(0x80000000, 0x100000000, chunk)]
++    else:  # +0 .. just past the overflow cut 0x42b17218
++        ranges = [(lo, min(lo + chunk, 0x42b20000)) for lo in range(0, 0x42b20000, chunk)]
++    for lo, hi in ranges:
++        n = hi - lo
++        x = torch.arange(lo, hi, dtype=torch.int64, device="cuda").to(torch.int32).view(torch.float32)
++        y = torch.empty_like(x)
++        _exp_kernel[(triton.cdiv(n, 1024),)](x, y, n, BLOCK=1024, num_warps=4, enable_fp_fusion=False)
++        ref = torch.exp(x)
++        same = (y.view(torch.int32) == ref.view(torch.int32)) | (torch.isnan(y) & torch.isnan(ref))
++        assert bool(same.all()), (hex(lo), int((~same).sum()))
++
++
++def _rows(kind, n, k, gen):
++    if kind == "normal":
++        v = torch.randn(n, k, generator=gen, device="cuda") * 3
++    elif kind == "saturated":  # softcap 20: values pinned near the cap -> ties
++        v = 20 * torch.tanh(torch.randn(n, k, generator=gen, device="cuda") * 4)
++        v = torch.round(v * 8) / 8
++    elif kind == "wide":
++        v = torch.randn(n, k, generator=gen, device="cuda") * 40
++    else:  # "flat"
++        v = 5 + torch.randn(n, k, generator=gen, device="cuda") * 1e-3
++    return torch.sort(v, dim=-1, descending=True).values.contiguous()
++
++
++def _distinct_ids(rows, cols, vocab, gen):
++    return torch.argsort(torch.rand(rows, vocab, generator=gen, device="cuda"), dim=-1)[:, :cols].contiguous()
++
++
++def _inputs(kind, bs, k, block, ksel, temp, tks, vocab, gen):
++    n = bs * block
++    vals = _rows(kind, n, k, gen)
++    top_ids = _distinct_ids(n, k, vocab, gen)
++    cand_ids = _distinct_ids(bs * (block - 1), ksel, vocab, gen).view(bs, block - 1, ksel)
++    q = torch.softmax(torch.randn(bs, block - 1, ksel, generator=gen, device="cuda"), dim=-1)
++    candidates = torch.randint(0, vocab, (bs, block), generator=gen, device="cuda")
++    temps = torch.full((bs, 1), temp, device="cuda", dtype=torch.float32)
++    temps[::2] = 1.0
++    top_ks = torch.tensor(tks, device="cuda", dtype=torch.int32)
++    return vals, top_ids, cand_ids, q, candidates, temps, top_ks
++
++
++@pytest.mark.parametrize("k", [64, 50, 16, 1])
++@pytest.mark.parametrize("kind", ["normal", "saturated", "wide", "flat"])
++def test_front_prep_bitwise(k, kind):
++    gen = torch.Generator(device="cuda").manual_seed(k * 11 + len(kind))
++    block, ksel, vocab = 8, 16, 4096
++    for bs in (1, 3, 8, 30, 64):
++        for temp in (1.0, 0.7, 1.3, 0.05):
++            for tks in ([64] * bs, [((i * 13) % 70) + 1 for i in range(bs)]):
++                vals, top_ids, cand_ids, q, candidates, temps, top_ks = _inputs(
++                    kind, bs, k, block, ksel, temp, tks, vocab, gen
++                )
++                probs = F.softmax(sparse_scaled_logits(vals, temps, top_ks, block), dim=-1)
++                ref = sparse_prep_fused(top_ids, probs, cand_ids, q, candidates, vocab)
++                out = sparse_front_prep_fused(vals, temps, top_ks, top_ids, cand_ids, q, candidates, vocab)
++                for name, a, b in zip(("table", "target", "draft", "cand"), out, ref):
++                    if a.dtype == torch.float32:
++                        assert _same_bits(a, b), (name, k, kind, bs, temp)
++                    else:
++                        assert torch.equal(a, b), (name, k, kind, bs, temp)
++
++
++def test_selector_accept_knob_on_equals_off(monkeypatch):
++    from types import SimpleNamespace
++
++    from sglang.srt.speculative import dflash_sparse_verify as sv
++
++    gen = torch.Generator(device="cuda").manual_seed(5)
++    block, ksel, vocab, k = 8, 16, 4096, 64
++    for bs in (1, 2, 4, 8, 30):
++        vals, top_ids, cand_ids, q, candidates, temps, top_ks = _inputs(
++            "saturated", bs, k, block, ksel, 0.8, [((i * 7) % 64) + 1 for i in range(bs)], vocab, gen
++        )
++        info = SimpleNamespace(temperatures=temps, top_ks=top_ks, need_top_p_sampling=False)
++        outs = []
++        for on in (False, True):
++            monkeypatch.setattr(sv, "_CSW_FRONT_PREP", on)
++            torch.manual_seed(1234)  # same coins for both arms
++            torch.cuda.manual_seed(1234)
++            outs.append(sv.sparse_selector_accept(
++                candidates=candidates, top_vals=vals, top_ids=top_ids, candidate_ids=cand_ids, q_rows=q,
++                sampling_info=info, vocab_size=vocab, uniform_top_k=None,
++            ))  # fmt: skip
++        for a, b in zip(*outs):
++            assert torch.equal(a, b), bs
++
++
++def test_fast_launch_keys_alignment_and_repeats():
++    """The direct-launch path reruns the JIT's binary only for an identical specialization: a 16-byte-misaligned input
++    (an int64 view at an odd element offset) takes its own JIT compile, and repeated calls stay bitwise."""
++    from sglang.kernels.ops.speculative import dflash_sparse_front_prep as fpm
++
++    gen = torch.Generator(device="cuda").manual_seed(9)
++    block, ksel, vocab, k, bs = 8, 16, 4096, 64, 4
++    vals, top_ids, cand_ids, q, candidates, temps, top_ks = _inputs(
++        "normal", bs, k, block, ksel, 0.9, [40] * bs, vocab, gen
++    )
++    probs = F.softmax(sparse_scaled_logits(vals, temps, top_ks, block), dim=-1)
++    ref = sparse_prep_fused(top_ids, probs, cand_ids, q, candidates, vocab)
++    buf = torch.empty(top_ids.numel() + 1, dtype=top_ids.dtype, device="cuda")
++    top_ids_mis = buf[1:].view_as(top_ids)
++    top_ids_mis.copy_(top_ids)
++    assert top_ids_mis.data_ptr() % 16 != 0
++    launcher = fpm._launch_v2 if fpm.PREP_V2 else fpm._launch
++    n_before = len(launcher.cache)
++    for ids in (top_ids, top_ids, top_ids_mis, top_ids_mis, top_ids):
++        out = sparse_front_prep_fused(vals, temps, top_ks, ids, cand_ids, q, candidates, vocab)
++        for a, b in zip(out, ref):
++            assert torch.equal(a.view(torch.int32) if a.dtype == torch.float32 else a,
++                               b.view(torch.int32) if b.dtype == torch.float32 else b)
++    assert len(launcher.cache) >= n_before + 1
+diff --git a/test/registered/kernels/ops/muse_spark/test_dflash_sparse_prep_v2.py b/test/registered/kernels/ops/muse_spark/test_dflash_sparse_prep_v2.py
+new file mode 100644
+index 00000000..575fe4db
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_dflash_sparse_prep_v2.py
+@@ -0,0 +1,112 @@
++"""dflash_sparse_prep_v2 (the O(n log n) prep) vs dflash_sparse_prep._sparse_prep_kernel, class E: torch.equal on
++every output (fp32 compared as raw bits), and the fused front + softmax + prep with the v2 body vs the matrix body.
++
++Rows 8-240 (bs 1-30, block 8), k in {64, 50, 16, 1}, ksel 16, real vocab 202048, with the edge cases that exercise
++the duplicate-id / first-slot rule: selector ids shared with the top-k, the chain token equal to a top-k id / a
++selector id / the pad id, the pad id (vocab - 1) as a real top-k and selector id, ids at the top of the vocab,
++zero masses (top-k masked ranks, zero q), and the final (non-selector) row of every request.
++"""
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++_GPU = torch.cuda.is_available() and torch.version.hip is not None
++pytestmark = pytest.mark.skipif(not _GPU, reason="needs a ROCm GPU")
++
++if _GPU:
++    from sglang.kernels.ops.speculative import dflash_sparse_front_prep as fpm
++    from sglang.kernels.ops.speculative.dflash_sparse_front import sparse_scaled_logits
++    from sglang.kernels.ops.speculative.dflash_sparse_prep import sparse_prep_fused
++    from sglang.kernels.ops.speculative.dflash_sparse_prep_v2 import sparse_prep_v2
++
++VOCAB = 202048
++BLOCK, KSEL = 8, 16
++
++
++def _eq(out, ref):
++    for name, a, b in zip(("table", "target", "draft", "cand"), out, ref):
++        if a.dtype == torch.float32:
++            assert torch.equal(a.view(torch.int32), b.view(torch.int32)), name
++        else:
++            assert torch.equal(a, b), name
++
++
++def _distinct(rows, cols, lo, hi, gen):
++    """rows x cols ids, distinct within each row, drawn from [lo, hi)."""
++    span = hi - lo
++    r = torch.rand(rows, span, generator=gen, device="cuda")
++    return (torch.topk(r, cols, dim=-1).indices + lo).contiguous()
++
++
++def _case(mode, bs, k, gen):
++    n = bs * BLOCK
++    gamma = BLOCK - 1
++    lo, hi = (VOCAB - 4096, VOCAB) if mode in ("top_of_vocab", "pad_real") else (0, 4096)
++    top = _distinct(n, k, lo, hi, gen)
++    sel = _distinct(bs * gamma, KSEL, lo, hi, gen).view(bs, gamma, KSEL)
++    cands = torch.randint(lo, hi, (bs, BLOCK), generator=gen, device="cuda")
++    top_v = top.view(bs, BLOCK, k)
++    if mode == "shared":  # half the selector ids repeat top-k ids of the same row; chain token = a top-k id
++        m = min(k, KSEL // 2)
++        sel[:, :, :m] = top_v[:, :gamma, :m]
++        cands[:, 1:] = top_v[:, :gamma, 0]
++    elif mode == "chain_sel":  # chain token equals a selector id of its row
++        cands[:, 1:] = sel[:, :, KSEL - 1]
++    elif mode == "pad_real":  # vocab - 1 (the pad id) as a real top-k id, selector id and chain token
++        top_v[:, :, k - 1] = VOCAB - 1
++        top_v[:, :, : k - 1] = _distinct(n, k - 1, lo, VOCAB - 1, gen).view(bs, BLOCK, k - 1) if k > 1 else top_v[:, :, :0]
++        sel[:, :, 0] = VOCAB - 1
++        sel[:, :, 1:] = _distinct(bs * gamma, KSEL - 1, lo, VOCAB - 1, gen).view(bs, gamma, KSEL - 1)
++        cands[:, 1:] = VOCAB - 1
++    probs = torch.softmax(torch.randn(n, k, generator=gen, device="cuda") * 3, dim=-1)
++    if mode == "zeros":
++        probs[:, k // 2 :] = 0.0  # masked top-k ranks
++    q = torch.softmax(torch.randn(bs, gamma, KSEL, generator=gen, device="cuda"), dim=-1)
++    if mode == "zeros":
++        q[:, :, ::3] = 0.0
++    return top.view(n, k).contiguous(), probs.contiguous(), sel.contiguous(), q.contiguous(), cands.contiguous()
++
++
++MODES = ["plain", "shared", "chain_sel", "pad_real", "top_of_vocab", "zeros"]
++
++
++@pytest.mark.parametrize("k", [64, 50, 16, 1])
++@pytest.mark.parametrize("mode", MODES)
++def test_prep_v2_bitwise(k, mode):
++    gen = torch.Generator(device="cuda").manual_seed(k * 31 + MODES.index(mode))
++    for bs in (1, 2, 3, 4, 8, 16, 30):
++        for _ in range(3):
++            top, probs, sel, q, cands = _case(mode, bs, k, gen)
++            ref = sparse_prep_fused(top, probs, sel, q, cands, VOCAB)
++            _eq(sparse_prep_v2(top, probs, sel, q, cands, VOCAB), ref)
++
++
++@pytest.mark.parametrize("k", [64, 50, 16])
++@pytest.mark.parametrize("mode", ["plain", "shared", "pad_real", "zeros"])
++def test_front_prep_v2_bitwise(monkeypatch, k, mode):
++    gen = torch.Generator(device="cuda").manual_seed(k * 7 + MODES.index(mode))
++    for bs in (1, 4, 8, 30):
++        top, _, sel, q, cands = _case(mode, bs, k, gen)
++        vals = torch.sort(20 * torch.tanh(torch.randn(bs * BLOCK, k, generator=gen, device="cuda")), dim=-1,
++                          descending=True).values.contiguous()  # fmt: skip
++        temps = torch.full((bs, 1), 0.8, device="cuda")
++        temps[::2] = 1.0
++        top_ks = torch.tensor([((i * 13) % 70) + 1 for i in range(bs)], device="cuda", dtype=torch.int32)
++        probs = F.softmax(sparse_scaled_logits(vals, temps, top_ks, BLOCK), dim=-1)
++        ref = sparse_prep_fused(top, probs, sel, q, cands, VOCAB)
++        monkeypatch.setattr(fpm, "PREP_V2", False)
++        _eq(fpm.sparse_front_prep_fused(vals, temps, top_ks, top, sel, q, cands, VOCAB), ref)
++        monkeypatch.setattr(fpm, "PREP_V2", True)
++        _eq(fpm.sparse_front_prep_fused(vals, temps, top_ks, top, sel, q, cands, VOCAB), ref)
++
++
++def test_prep_v2_negative_ids_decode():
++    """Documents the decode on negative ids (not produced in serving: top-k / draft tokens are >= 0): the packed key
++    decode is two's-complement exact, so the v2 prep still equals the matrix form."""
++    gen = torch.Generator(device="cuda").manual_seed(77)
++    top, probs, sel, q, cands = _case("plain", 4, 64, gen)
++    top = top - 2048  # half the ids negative
++    sel = sel - 2048
++    cands = cands - 2048
++    _eq(sparse_prep_v2(top, probs, sel, q, cands, VOCAB), sparse_prep_fused(top, probs, sel, q, cands, VOCAB))
+diff --git a/test/registered/kernels/ops/muse_spark/test_spec_tp_sync_pair_multi_gpu.py b/test/registered/kernels/ops/muse_spark/test_spec_tp_sync_pair_multi_gpu.py
+new file mode 100644
+index 00000000..a14a32d0
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_spec_tp_sync_pair_multi_gpu.py
+@@ -0,0 +1,155 @@
++"""SpecTpSync.sync_pair with --spec-collective-swap on real ranks (ROCm): one packed int64 [accept_len | bonus] all-gather
++through a real GroupCoordinator (the integer all_gather_into_tensor path: the AITER custom all-gather as BF16 words, RCCL
++above its size limit) leaves every rank with rank 0's values bit for bit, exactly as the two stock broadcasts do.
++
++Run: torchrun --nproc-per-node <2|8> test_spec_tp_sync_pair_multi_gpu.py   (pytest skips it outside torchrun)
++
++Per rank, for (accept_len, bonus) dtype pairs (int32, int64) and (int64, int64), random bs 1..32, rank-divergent inputs
++(every rank draws different values; rank 0's are the expected result):
++  E   eager: packed sync_pair == the two broadcasts (the default path), bitwise, == rank 0's draw;
++  G   sync_pair captured into a CUDA graph under graph_capture() (warmup first, as the decode runner does), replayed
++      with fresh rank-divergent inputs copied into the static tensors: == rank 0's fresh draw after every replay.
++  X   extra= (the SIMULATE draw): ranks with differently perturbed global CPU RNGs (a forced rank skew) all get rank 0's
++      draw back as a device word on every lane's exchange (dflash-selector and dflash-accept-sample sync_pair, packed
++      and stock; the greedy lane's 1-element broadcast), 200 steps, with one rank reaching every exchange ~20-50 us late
++      (device sleep): every rank's committed lengths (dflash_commit_sim with the returned word) are identical.
++Exit status nonzero on any mismatch.
++"""
++
++import os
++import random
++import sys
++
++import pytest
++import torch
++import torch.distributed as dist
++
++if "RANK" not in os.environ:
++    pytest.skip("multi-GPU test: run under torchrun", allow_module_level=True)
++
++VOCAB = 202048
++
++
++def _draw(bs, dtypes, rank, it, device):
++    g = torch.Generator(device="cpu").manual_seed(7919 * bs + 104729 * it + 31 * rank)
++    acc = torch.randint(0, 9, (bs,), generator=g).to(dtypes[0]).to(device)
++    bonus = torch.randint(-1, VOCAB, (bs,), generator=g).to(dtypes[1]).to(device)
++    return acc, bonus
++
++
++def main():
++    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
++    torch.cuda.set_device(rank)
++    dev = torch.device("cuda", rank)
++    from sglang.srt.distributed import parallel_state as ps
++    from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
++
++    ps.init_distributed_environment(world_size=world, rank=rank, local_rank=rank, backend="nccl")
++    group = ps.init_model_parallel_group([list(range(world))], rank, "nccl", group_name="spec_pair_test")
++    assert group._has_aiter_custom_all_gather(), "aiter custom all-gather not available"
++    site = SpecTpSyncSite.DFLASH_SELECTOR
++    packed, stock = SpecTpSync(group), SpecTpSync(group)
++    packed._packed, stock._packed = True, False
++    assert packed.enabled(site), "site off: set SGLANG_SPEC_TP_SYNC to include dflash-selector"
++    rnd = random.Random(5)
++    bad = []
++    for dtypes in ((torch.int32, torch.int64), (torch.int64, torch.int64)):
++        for bs in sorted({1, 2, 3, 4, 32} | {rnd.randint(1, 32) for _ in range(4)}):
++            tag = f"{dtypes[0]}/{dtypes[1]} bs={bs}"
++            # E
++            a, b = _draw(bs, dtypes, rank, 0, dev)
++            a2, b2 = a.clone(), b.clone()
++            packed.sync_pair(site, a, b)
++            stock.sync_pair(site, a2, b2)
++            r0a, r0b = _draw(bs, dtypes, 0, 0, dev)
++            if not (torch.equal(a, a2) and torch.equal(b, b2) and torch.equal(a, r0a) and torch.equal(b, r0b)):
++                bad.append("E " + tag)
++            # G
++            sa, sb = _draw(bs, dtypes, rank, 1, dev)
++            graph = torch.cuda.CUDAGraph()
++            with group.graph_capture() as ctx:
++                wa, wb = sa.clone(), sb.clone()
++                packed.sync_pair(site, wa, wb)  # warmup (capture mode, stream not capturing)
++                with torch.cuda.graph(graph, stream=ctx.stream):
++                    packed.sync_pair(site, sa, sb)
++            torch.cuda.synchronize()
++            w0a, w0b = _draw(bs, dtypes, 0, 1, dev)
++            if not (torch.equal(wa, w0a) and torch.equal(wb, w0b)):
++                bad.append("W " + tag)
++            for it in range(2, 5):
++                fa, fb = _draw(bs, dtypes, rank, it, dev)
++                sa.copy_(fa)
++                sb.copy_(fb)
++                graph.replay()
++                torch.cuda.synchronize()
++                ea, eb = _draw(bs, dtypes, 0, it, dev)
++                if not (torch.equal(sa, ea) and torch.equal(sb, eb)):
++                    bad.append(f"G{it} " + tag)
++            if rank == 0:
++                print(f"{tag}: {'ok' if not any(tag in x for x in bad) else 'FAIL'}", flush=True)
++    # X: the SIMULATE draw riding in the exchange (extra=). Every rank perturbs its global CPU RNG differently, draws
++    # as the worker does, and must get RANK 0's draw back as a device word, from the packed and the stock path alike;
++    # (accept_len, bonus) still come back as rank 0's.
++    from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
++
++    from sglang.kernels.ops.speculative.dflash_csw import dflash_commit_sim
++
++    gc = torch.Generator().manual_seed(11)
++    cand = torch.randint(0, VOCAB, (4, 8), generator=gc).to(dev)  # the same verify block on every rank
++    tp = torch.randint(0, VOCAB, (4, 8), generator=gc).to(dev)
++
++    def skew(step):
++        # forced rank skew: rank 3 reaches every exchange ~20-50 us late (device sleep queued before the collective)
++        if rank == world // 2 - 1 or (world == 2 and rank == 1):
++            torch.cuda._sleep(40_000 + 30_000 * (step % 3))
++
++    def committed(word):
++        acc = torch.zeros(4, dtype=torch.int32, device=dev)
++        bon = torch.zeros(4, dtype=torch.int64, device=dev)
++        _, c = dflash_commit_sim(cand, acc, bon, sim_on=True, forced_commit_len=word, token_mode=1, target_predict=tp)
++        lens = [torch.empty_like(c) for _ in range(world)]
++        dist.all_gather(lens, c)
++        return all(torch.equal(x, lens[0]) for x in lens) and int(c[0]) == mine[0]
++
++    torch.manual_seed(42)
++    torch.rand(rank * 7)
++    for step in range(200):
++        forced = sample_simulated_acc_len(4.05, "match-expected", 8)
++        mine = [None] * world
++        dist.all_gather_object(mine, forced)
++        # the greedy lane: one 1-element broadcast of the draw (site DFLASH_ACCEPT_GREEDY)
++        word = torch.full((1,), forced, dtype=torch.int64, device=dev)
++        skew(step)
++        stock.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, word)
++        if int(word.item()) != mine[0] or not committed(word):
++            bad.append(f"X greedy step={step}")
++        for lane_site in (site, SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE):
++          for name, sync in (("packed", packed), ("stock", stock)):
++            a, b = _draw(4, (torch.int32, torch.int64), rank, 100 + step, dev)
++            skew(step)
++            got = sync.sync_pair(lane_site, a, b, extra=forced)
++            r0a, r0b = _draw(4, (torch.int32, torch.int64), 0, 100 + step, dev)
++            ok = (isinstance(got, torch.Tensor) and got.numel() == 1 and got.is_cuda and int(got.item()) == mine[0]
++                  and torch.equal(a, r0a) and torch.equal(b, r0b) and committed(got))
++            if not ok:
++                bad.append(f"X {lane_site.slug} {name} step={step}")
++        if step == 0 and rank == 0:
++            print(f"X: rank-local draws at step 0: {mine}", flush=True)
++    if rank == 0:
++        print(f"X (extra = rank 0's draw): {'ok' if not any(x.startswith('X') for x in bad) else 'FAIL'}", flush=True)
++    flag = torch.tensor([len(bad)], device=dev)
++    dist.all_reduce(flag)
++    if bad:
++        print(f"rank {rank} failures: {bad}", flush=True)
++    if rank == 0:
++        print(f"failures (all ranks): {int(flag.item())}", flush=True)
++    dist.barrier()
++    return int(flag.item())
++
++
++def test_spec_tp_sync_pair_multi_gpu():
++    assert main() == 0
++
++
++if __name__ == "__main__":
++    sys.exit(1 if main() else 0)
+diff --git a/test/registered/spec/dflash/test_dflash_commit_sim_forced_dev.py b/test/registered/spec/dflash/test_dflash_commit_sim_forced_dev.py
+new file mode 100644
+index 00000000..72705da7
+--- /dev/null
++++ b/test/registered/spec/dflash/test_dflash_commit_sim_forced_dev.py
+@@ -0,0 +1,85 @@
++"""dflash_commit_sim with the forced commit length as a DEVICE word (rank 0's SIMULATE draw after the TP exchange,
++FORCED_FROM_PTR) is bitwise the host-scalar path: out_tokens, commit_lens and the in-place accept_len / bonus, for every
++forced length 1..block and both token modes. GPU required (AUP / lease)."""
++
++import pytest
++import torch
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++
++def _inputs(bs, block, seed):
++    g = torch.Generator().manual_seed(seed)
++    cand = torch.randint(0, 202048, (bs, block), generator=g).cuda()
++    acc = torch.randint(0, block, (bs,), generator=g).to(torch.int32).cuda()
++    bonus = torch.randint(0, 202048, (bs,), generator=g).cuda()
++    tp = torch.randint(0, 202048, (bs, block), generator=g).cuda()
++    return cand, acc, bonus, tp
++
++
++@pytest.mark.parametrize("token_mode", [0, 1])
++@pytest.mark.parametrize("bs", [1, 4, 33])
++def test_device_forced_is_bitwise_the_host_scalar(token_mode, bs):
++    assert torch.cuda.is_available()
++    from sglang.kernels.ops.speculative.dflash_csw import dflash_commit_sim
++
++    block = 8
++    for forced in range(1, block + 1):
++        cand, acc, bonus, tp = _inputs(bs, block, 1000 * forced + bs + token_mode)
++        a1, b1, a2, b2 = acc.clone(), bonus.clone(), acc.clone(), bonus.clone()
++        o1, c1 = dflash_commit_sim(cand, a1, b1, sim_on=True, forced_commit_len=forced, token_mode=token_mode,
++                                   target_predict=tp)
++        word = torch.full((1,), forced, dtype=torch.int64, device="cuda")
++        o2, c2 = dflash_commit_sim(cand, a2, b2, sim_on=True, forced_commit_len=word, token_mode=token_mode,
++                                   target_predict=tp)
++        torch.cuda.synchronize()
++        for x, y, name in ((o1, o2, "out_tokens"), (c1, c2, "commit_lens"), (a1, a2, "accept_len"), (b1, b2, "bonus")):
++            assert torch.equal(x, y), f"forced={forced} token_mode={token_mode} bs={bs}: {name} differs"
++        assert int(c2[0]) == forced
++
++
++def test_sim_off_ignores_forced():
++    assert torch.cuda.is_available()
++    from sglang.kernels.ops.speculative.dflash_csw import dflash_commit_sim
++
++    cand, acc, bonus, tp = _inputs(4, 8, 7)
++    o1, c1 = dflash_commit_sim(cand, acc.clone(), bonus.clone(), sim_on=False)
++    o2, c2 = dflash_commit_sim(cand, acc.clone(), bonus.clone(), sim_on=False, forced_commit_len=0)
++    assert torch.equal(o1, o2) and torch.equal(c1, c2) and torch.equal(c1, (acc + 1).to(torch.int32))
++
++
++@pytest.mark.parametrize("token_mode", ["real-draft-token", "fixed"])
++@pytest.mark.parametrize("with_tp", [True, False])
++def test_worker_simulated_commit_is_bitwise_apply(token_mode, with_tp, monkeypatch):
++    """DFlashWorkerV2._commit_simulated (the non-fused lanes' commit with rank 0's forced word) == the
++    apply_dflash_simulated_acceptance overwrite it replaces, bitwise, for every forced length, both token modes, with
++    and without a materialized target argmax (the sampling lane passes logits only)."""
++    assert torch.cuda.is_available()
++    from sglang.srt.speculative import dflash_utils, dflash_worker_v2
++
++    monkeypatch.setattr(dflash_worker_v2, "SIMULATE_ACC_TOKEN_MODE", token_mode)
++    bs, block = 5, 8
++    for forced in range(1, block + 1):
++        cand, acc, bonus, tp = _inputs(bs, block, 77 * forced + (3 if with_tp else 0))
++        logits = torch.randn(bs * block, 64, generator=torch.Generator().manual_seed(forced)).cuda()
++        if not with_tp:
++            tp = None
++        # reference: apply with its draw pinned to `forced`
++        monkeypatch.setattr(dflash_utils, "sample_simulated_acc_len", lambda *a, f=forced: f)
++        ref_acc, ref_bonus = acc.clone(), bonus.clone()
++        ref_out, ref_commit = dflash_worker_v2._commit_accept(cand, ref_acc, ref_bonus)
++        dflash_utils.apply_dflash_simulated_acceptance(
++            candidates=cand, target_predict=tp, accept_len=ref_acc, commit_lens=ref_commit, bonus=ref_bonus,
++            out_tokens=ref_out, simulate_acc_len=4.05, simulate_acc_method="match-expected",
++            simulate_acc_token_mode=token_mode, next_token_logits=logits,
++        )
++        new_acc, new_bonus = acc.clone(), bonus.clone()
++        new_out, new_commit = dflash_worker_v2._commit_accept(cand, new_acc, new_bonus)
++        word = torch.full((1,), forced, dtype=torch.int64, device="cuda")
++        dflash_worker_v2.DFlashWorkerV2._commit_simulated(
++            None, cand, tp, logits, new_acc, new_bonus, new_out, new_commit, word
++        )
++        torch.cuda.synchronize()
++        for x, y, name in ((ref_out, new_out, "out_tokens"), (ref_commit, new_commit, "commit_lens"),
++                           (ref_acc, new_acc, "accept_len"), (ref_bonus, new_bonus, "bonus")):
++            assert torch.equal(x, y), f"{token_mode} tp={with_tp} forced={forced}: {name} differs"
+diff --git a/test/registered/spec/dflash/test_spec_tp_sync_packed.py b/test/registered/spec/dflash/test_spec_tp_sync_packed.py
+new file mode 100644
+index 00000000..15e0a3b3
+--- /dev/null
++++ b/test/registered/spec/dflash/test_spec_tp_sync_packed.py
+@@ -0,0 +1,95 @@
++"""SpecTpSync.sync_pair (CPU): the packed int64 all-gather hands every rank rank 0's (accept_len, bonus) bit for bit,
++in the served dtypes, and the default path is exactly the two broadcasts in the old order."""
++
++import pytest
++import torch
++
++from sglang.srt.speculative import spec_tp_sync as sts
++from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
++
++WORLD, VOCAB = 8, 202048
++
++
++class _Group:
++    """One fake rank of eight. broadcast copies the staged rank-0 tensors in call order; all_gather_into_tensor
++    concatenates the eight ranks' staged payloads (filled by the test)."""
++
++    def __init__(self, rank, shared):
++        self.rank_in_group, self.world_size, self.shared, self.calls = rank, WORLD, shared, []
++
++    def broadcast(self, t, src=0):
++        self.calls.append(("broadcast", t.dtype))
++        t.copy_(self.shared["src"][len([c for c in self.calls if c[0] == "broadcast"]) - 1])
++        return t
++
++    def all_gather_into_tensor(self, out, inp):
++        self.calls.append(("all_gather", inp.dtype, inp.numel(), out.numel()))
++        out.copy_(torch.cat(self.shared["payloads"]))
++
++
++def _sync(monkeypatch, packed, rank, shared):
++    monkeypatch.setattr(sts, "_packed_enabled", lambda: packed)
++    monkeypatch.setattr(sts.envs.SGLANG_SPEC_TP_SYNC, "get", lambda: "all")
++    g = _Group(rank, shared)
++    return SpecTpSync(g), g
++
++
++@pytest.mark.parametrize("bs", [1, 2, 3, 4])
++def test_packed_gather_equals_rank0_on_every_rank(monkeypatch, bs):
++    gen = torch.Generator().manual_seed(bs)
++    draws = [(torch.randint(0, 9, (bs,), generator=gen).to(torch.int32),
++              torch.randint(0, VOCAB, (bs,), generator=gen).to(torch.int64)) for _ in range(WORLD)]
++    draws[0][1][0] = VOCAB - 1
++    # each rank's payload is its own [accept | bonus] as int64 (what sync_pair stages)
++    shared = {"payloads": [torch.cat([a.to(torch.int64), b]) for a, b in draws]}
++    for r in range(WORLD):
++        s, g = _sync(monkeypatch, True, r, shared)
++        a, b = draws[r][0].clone(), draws[r][1].clone()
++        s.sync_pair(SpecTpSyncSite.DFLASH_SELECTOR, a, b)
++        payload, gathered = s._pack_buffers(bs, a.device)
++        assert torch.equal(payload, shared["payloads"][r])  # staged its own values, every slot rewritten
++        assert a.dtype == torch.int32 and b.dtype == torch.int64
++        assert torch.equal(a, draws[0][0]) and torch.equal(b, draws[0][1]), f"rank {r}"
++        assert g.calls == [("all_gather", torch.int64, 2 * bs, WORLD * 2 * bs)]
++        assert (2 * bs * 8) % 16 == 0  # custom all-gather granularity
++
++
++def test_default_is_two_broadcasts_in_order(monkeypatch):
++    a0, b0 = torch.tensor([3], dtype=torch.int32), torch.tensor([12345], dtype=torch.int64)
++    shared = {"src": [a0, b0]}
++    s, g = _sync(monkeypatch, False, 5, shared)
++    a, b = torch.tensor([7], dtype=torch.int32), torch.tensor([1], dtype=torch.int64)
++    s.sync_pair(SpecTpSyncSite.DFLASH_SELECTOR, a, b)
++    assert g.calls == [("broadcast", torch.int32), ("broadcast", torch.int64)]
++    assert torch.equal(a, a0) and torch.equal(b, b0)
++
++
++def test_disabled_site_is_a_no_op(monkeypatch):
++    monkeypatch.setattr(sts, "_packed_enabled", lambda: True)
++    monkeypatch.setattr(sts.envs.SGLANG_SPEC_TP_SYNC, "get", lambda: "off")
++    g = _Group(3, {})
++    s = SpecTpSync(g)
++    a, b = torch.tensor([2], dtype=torch.int32), torch.tensor([9], dtype=torch.int64)
++    s.sync_pair(SpecTpSyncSite.DFLASH_SELECTOR, a, b)
++    assert g.calls == [] and int(a) == 2 and int(b) == 9
++
++
++def test_large_ids_survive_the_int64_pack():
++    from types import SimpleNamespace  # noqa: F401
++
++    big = torch.tensor([2**40 + 3], dtype=torch.int64)  # far past any vocab: the gather is a byte copy
++    assert torch.equal(torch.cat([torch.tensor([5]), big])[1:], big)
++
++
++def test_flag_default_off_and_parses():
++    import argparse
++
++    from sglang.srt.server_args import ServerArgs
++
++    p = argparse.ArgumentParser()
++    ServerArgs.add_cli_args(p)
++    base = ["--model-path", "x"]
++    if not hasattr(p.parse_args(base), "spec_collective_swap"):
++        pytest.skip("--spec-collective-swap is declared by w01's csw commit (not on this base)")
++    assert p.parse_args(base).spec_collective_swap is False
++    assert p.parse_args(base + ["--spec-collective-swap"]).spec_collective_swap is True

@@ -1,0 +1,87 @@
+From a3c5f145d33ac6148ef925cc4644ee9f670bc045 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:37 +0000
+Subject: [PATCH 100/103] part 101: skip the overlap step's forward wait on a
+ drained schedule stream (SGLANG_MUSE_SKIP_DRAINED_SCHED_WAIT, default off)
+
+Code, default off (env switch); bit-exact gate passed with the switch on; byte-identical behavior with it off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/srt/environ.py            |  3 +++
+ sglang/srt/managers/scheduler.py | 30 +++++++++++++++++++++++++++++-
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/sglang/srt/environ.py b/sglang/srt/environ.py
+index d49efb1e..98f7fd76 100644
+--- a/sglang/srt/environ.py
++++ b/sglang/srt/environ.py
+@@ -1920,6 +1920,9 @@ class Envs:
+     SGLANG_MUSE_FUSED_QKV_CACHE = EnvBool(True)
+     SGLANG_MUSE_QK_ROPE_CACHE = EnvBool(True)
+     SGLANG_MUSE_FUSED_UNPOOL_BOUNDARY = EnvBool(True)
++    # Skip the overlap step's forward_stream.wait_stream(schedule_stream) when the schedule stream has already
++    # drained (hipStreamQuery says every enqueued op completed); off by default, set per cell.
++    SGLANG_MUSE_SKIP_DRAINED_SCHED_WAIT = EnvBool(False)
+     # Target-verify and DFlash draft-block embeddings from a replicated full-vocab table: a local lookup in
+     # place of the vocab-parallel lookup + all-reduce (one nonzero addend per element, so the bytes are equal;
+     # load-time self-check). Costs vocab x hidden bf16 per rank (3.3 GB); off by default, set per cell.
+diff --git a/sglang/srt/managers/scheduler.py b/sglang/srt/managers/scheduler.py
+index 02c9f216..b8676116 100644
+--- a/sglang/srt/managers/scheduler.py
++++ b/sglang/srt/managers/scheduler.py
+@@ -438,6 +438,8 @@ def _accumulate_decode_moment(
+ 
+ _is_npu = is_npu()
+ _is_hip = is_hip()
++# Read once per process (rank-invariant: the same serve.json cell env on every rank).
++_SKIP_DRAINED_SCHED_WAIT = envs.SGLANG_MUSE_SKIP_DRAINED_SCHED_WAIT.get()
+ 
+ 
+ class Scheduler(
+@@ -1948,10 +1950,35 @@ class Scheduler(
+         # The global WAR barrier fences the scheduler's next shared-buffer write
+         # on the previous forward's read of the unified memory pool.
+         self._war_barrier_enabled = war_barrier_enabled()
++        self._drained_wait_tally = [0, 0]  # [skipped, kept] for the drained schedule-stream wait skip
+         with self.device_module.StreamContext(self.schedule_stream):
+             self.metrics_reporter.start_scheduler_time_accounting()
+             dispatch_event_loop(self)
+ 
++    def _skip_drained_schedule_wait(self) -> bool:
++        """SGLANG_MUSE_SKIP_DRAINED_SCHED_WAIT (default off; set per serve.json cell): the overlap step's
++        ``forward_stream.wait_stream(schedule_stream)`` is skipped only when ``schedule_stream.query()`` reports every
++        operation ever enqueued on the schedule stream as already COMPLETE. With no pending producer the fence orders
++        nothing (no RAW the forward could miss), and the forward stream issues nothing the schedule stream later
++        reads before its own fences (WAR unchanged). The check is host-side (hipStreamQuery); a busy schedule
++        stream keeps the fence. Proof: one ACTIVE line per process, one line at the first skip and at the first kept fence,
++        then a skipped/kept tally every 1024 steps."""
++        if not _SKIP_DRAINED_SCHED_WAIT or self.device == "cpu" or not (_is_hip or is_cuda()):
++            return False
++        skip = bool(self.schedule_stream.query())
++        tally = getattr(self, "_drained_wait_tally", None)
++        if tally is None:
++            tally = self._drained_wait_tally = [0, 0]
++        tally[0 if skip else 1] += 1
++        n = tally[0] + tally[1]
++        if n == 1:
++            logger.info("Muse drained schedule-stream wait skip ACTIVE (fence kept whenever the schedule stream is busy)")
++        if tally[0 if skip else 1] == 1:
++            logger.info("Muse drained schedule-stream wait: first %s at step %d", "skip" if skip else "kept fence", n)
++        if n % 1024 == 0:
++            logger.info("Muse drained schedule-stream wait skip: skipped %d / kept %d of %d steps", tally[0], tally[1], n)
++        return skip
++
+     def _apply_war_barrier(self):
+         # WAR: keep later schedule_stream writes behind this forward's shared reads.
+         # Clearing matters: a phase that skips the publish then falls back to coarse.
+@@ -4599,7 +4626,8 @@ class Scheduler(
+                     self._confidence_budget_prepare(batch, self.future_map)
+ 
+                 with self.forward_stream_ctx:
+-                    self.forward_stream.wait_stream(self.schedule_stream)
++                    if not self._skip_drained_schedule_wait():
++                        self.forward_stream.wait_stream(self.schedule_stream)
+                     if gpu_only_lens:
+                         # publish_ready was recorded on forward_stream: stream order
+                         # fences the gather, no host sync / event wait needed.

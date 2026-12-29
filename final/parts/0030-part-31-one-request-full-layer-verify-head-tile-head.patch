@@ -1,0 +1,221 @@
+From 690816aa8ec6c6663d2543c13a2ca94903d6066e Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:24 +0000
+Subject: [PATCH 030/103] part 31: one-request full-layer verify (head-tile /
+ head-partials split, load-first reduce)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ops/attention/gqa_verify_splitkv_2kv.py   | 131 ++++++++++++++++--
+ .../ops/muse_spark/verify_attention.py        |  12 +-
+ 2 files changed, 128 insertions(+), 15 deletions(-)
+
+diff --git a/sglang/kernels/ops/attention/gqa_verify_splitkv_2kv.py b/sglang/kernels/ops/attention/gqa_verify_splitkv_2kv.py
+index 396a5af7..db7b6b3a 100644
+--- a/sglang/kernels/ops/attention/gqa_verify_splitkv_2kv.py
++++ b/sglang/kernels/ops/attention/gqa_verify_splitkv_2kv.py
+@@ -17,6 +17,7 @@ import triton.language as tl
+ 
+ from sglang.kernels.ops.muse_spark.verify_attention import (
+     FULL_SLOTS,
++    apply_norm_gate,
+     output_norm_gate,
+     verify_partials,
+ )
+@@ -280,6 +281,112 @@ def _vv2_partials(
+     tl.store(PARTIAL + i1[:, None] * 64 + d[None, :], acc1)
+ 
+ 
++@triton.jit
++def _vv2_head_tile(acc, m, l, q, c, K, V, blocks, tile, kv_s0, kv_s1, head_off, nr, d, context, kvlen, qrel,
++                   BN: tl.constexpr, PAGE: tl.constexpr, MASKED: tl.constexpr):
++    # one KV head of _vv2_tile (exact mode): the same operations on that head's rows
++    positions = tile * BN + nr
++    if MASKED:
++        valid = positions < kvlen
++    kb = blocks * kv_s0 + (nr % PAGE) * kv_s1 + head_off
++    if MASKED:
++        k = tl.load(K + kb[None, :] + d[:, None], mask=valid[None, :], other=0.0)
++        v = tl.load(V + kb[:, None] + d[None, :], mask=valid[:, None], other=0.0)
++    else:
++        k = tl.load(K + kb[None, :] + d[:, None])
++        v = tl.load(V + kb[:, None] + d[None, :])
++    s = tl.dot(q, k.to(tl.bfloat16))
++    if MASKED:
++        vis = (positions[None, :] <= (context + qrel)[:, None]) & valid[None, :]
++        s = tl.where(vis, s, float("-inf"))
++    n = tl.maximum(m, tl.max(s, axis=1) * c)
++    if MASKED:
++        n = tl.where(n > float("-inf"), n, 0.0)
++    p = tl.exp2(tl.fma(s, c[:, None], -n[:, None]))
++    r = tl.exp2(m - n)
++    l = l * r + tl.sum(p, axis=1)
++    acc = tl.dot(p.to(tl.bfloat16), v.to(tl.bfloat16), acc=acc * r[:, None])
++    return acc, n, l
++
++
++@triton.jit
++def _vv2_head_partials(
++    Q,
++    K,
++    V,
++    SEQ,
++    TABLE,
++    PARTIAL,
++    MAXIMUM,
++    DENOM,
++    K_SCALE,
++    q_stride_0,
++    q_stride_1,
++    kv_s0: tl.constexpr,
++    kv_s1: tl.constexpr,
++    table_stride,
++    HEADS: tl.constexpr,
++    PAGE: tl.constexpr,
++    SPLITS: tl.constexpr,
++    SCALE: tl.constexpr,
++    BN: tl.constexpr,
++):
++    # _vv2_partials (exact mode) with one KV head per program: twice the programs on the same splits, so each CU
++    # streams two independent tiles; the two heads of a split run 8 programs apart, on the same XCD (round-robin
++    # dispatch), and share the 128-byte KV lines in its L2. Page ids are loaded one tile ahead.
++    pid = tl.program_id(0)
++    w = pid % 16
++    kvh = w // 8
++    slot = (pid // 16) * 8 + w % 8
++    seq = slot // SPLITS
++    split = slot % SPLITS
++    kvlen = tl.load(SEQ + seq)
++    context = kvlen - 8
++    mr = tl.arange(0, 64)
++    d = tl.arange(0, 64)
++    nr = tl.arange(0, BN)
++    qrel = mr // 8
++    qrow = seq * 8 + qrel
++    head = kvh * 8 + mr % 8
++    q = tl.load(Q + qrow[:, None] * q_stride_0 + head[:, None] * q_stride_1 + d[None, :]).to(tl.float32)
++    scale = SCALE * 1.4426950408889634
++    if K_SCALE is not None:
++        scale *= tl.load(K_SCALE)
++    qc = q.to(tl.bfloat16)
++    c = tl.full((64,), 1.0, tl.float32) * scale
++    tiles = tl.cdiv(kvlen, BN)
++    tps = tl.cdiv(tiles, SPLITS)
++    begin = split * tps
++    end = tl.minimum(tiles, begin + tps)
++    interior_end = tl.minimum(end, (context + 1) // BN)
++    m = tl.full((64,), float("-inf"), tl.float32)
++    l = tl.zeros((64,), tl.float32)
++    acc = tl.zeros((64, 64), tl.float32)
++    head_off = kvh * 64
++    table_row = TABLE + seq * table_stride
++    pos0 = begin * BN + nr
++    nxt_blocks = tl.load(table_row + pos0 // PAGE, mask=pos0 < kvlen, other=0)
++    for tile in range(begin, interior_end):
++        blocks = nxt_blocks
++        pos1 = (tile + 1) * BN + nr
++        nxt_blocks = tl.load(table_row + pos1 // PAGE, mask=pos1 < kvlen, other=0)
++        acc, m, l = _vv2_head_tile(
++            acc, m, l, qc, c, K, V, blocks, tile, kv_s0, kv_s1, head_off, nr, d, context, kvlen, qrel, BN, PAGE,
++            False,
++        )
++    for tile in range(tl.maximum(begin, interior_end), end):
++        pos1 = tile * BN + nr
++        blocks = tl.load(table_row + pos1 // PAGE, mask=pos1 < kvlen, other=0)
++        acc, m, l = _vv2_head_tile(
++            acc, m, l, qc, c, K, V, blocks, tile, kv_s0, kv_s1, head_off, nr, d, context, kvlen, qrel, BN, PAGE,
++            True,
++        )
++    i = (qrow * HEADS + head) * SPLITS + split
++    tl.store(MAXIMUM + i, m)
++    tl.store(DENOM + i, l)
++    tl.store(PARTIAL + i[:, None] * 64 + d[None, :], acc)
++
++
+ @triton.jit
+ def _vv2_reduce(
+     PARTIAL,
+@@ -295,25 +402,30 @@ def _vv2_reduce(
+     gate_stride_0=0,
+     eps=0.0,
+ ):
+-    # identical math to production _verify_reduce
++    # identical math to production _verify_reduce; every load is issued before the first reduction (a load after
++    # it pays its memory latency serially)
+     token, head = tl.program_id(0), tl.program_id(1)
+     segments = tl.arange(0, SPLITS)
+     d = tl.arange(0, 64)
+     index = (token * HEADS + head) * SPLITS + segments
+     maximum = tl.load(MAXIMUM + index)
+     denom = tl.load(DENOM + index)
++    partial = tl.load(PARTIAL + index[:, None] * 64 + d[None, :])
++    if GATE is not None:
++        gate = tl.load(GATE + token * gate_stride_0 + head * 64 + d)
++    if V_SCALE is not None:
++        v_scale = tl.load(V_SCALE)
+     global_max = tl.max(tl.where(denom > 0, maximum, float("-inf")), axis=0)
+     global_max = tl.where(global_max > float("-inf"), global_max, 0.0)
+     weights = tl.where(denom > 0, tl.exp2(maximum - global_max), 0.0)
+     total = tl.sum(denom * weights, axis=0)
+-    partial = tl.load(PARTIAL + index[:, None] * 64 + d[None, :])
+     accum = tl.sum(partial * weights[:, None], axis=0)
+     inverse = tl.where(total > 0, 1.0 / total, 0.0)
+     if V_SCALE is not None:
+-        inverse *= tl.load(V_SCALE)
+-    o = output_norm_gate(
+-        accum * inverse, GATE, token * gate_stride_0 + head * 64 + d, eps
+-    )
++        inverse *= v_scale
++    o = accum * inverse
++    if GATE is not None:
++        o = apply_norm_gate(o, gate, eps)
+     tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, o)
+ 
+ 
+@@ -466,7 +578,7 @@ def gqa_verify_splitkv_2kv(
+     partial = torch.empty((*state_shape, HD), dtype=torch.float32, device=q.device)
+     maximum = torch.empty(state_shape, dtype=torch.float32, device=q.device)
+     denom = torch.empty(state_shape, dtype=torch.float32, device=q.device)
+-    _vv2_partials[(num_seqs * splits,)](
++    _vv2_head_partials[(num_seqs * splits * HKV,)](
+         q,
+         k,
+         v,
+@@ -486,11 +598,6 @@ def gqa_verify_splitkv_2kv(
+         splits,
+         float(softmax_scale),
+         bn,
+-        False,
+-        False,
+-        8,
+-        False,
+-        False,
+         num_warps=num_warps,
+         num_stages=num_stages,
+         matrix_instr_nonkdim=16,
+diff --git a/sglang/kernels/ops/muse_spark/verify_attention.py b/sglang/kernels/ops/muse_spark/verify_attention.py
+index d5021276..0676b0dc 100644
+--- a/sglang/kernels/ops/muse_spark/verify_attention.py
++++ b/sglang/kernels/ops/muse_spark/verify_attention.py
+@@ -28,12 +28,18 @@ def output_norm_gate(o, GATE, gate_index, eps):
+     computes it from the BF16 attention output; ``GATE is None`` returns ``o`` unchanged.
+     """
+     if GATE is not None:
+-        o = o.to(tl.bfloat16).to(tl.float32)
+-        rstd = 1.0 / tl.sqrt(tl.sum(o * o, axis=0) / 64 + eps)
+-        o = o * rstd * tl.sigmoid(tl.load(GATE + gate_index).to(tl.float32))
++        o = apply_norm_gate(o, tl.load(GATE + gate_index), eps)
+     return o
+ 
+ 
++@triton.jit
++def apply_norm_gate(o, gate, eps):
++    """``output_norm_gate`` with the gate row already loaded (callers issue that load ahead of their reductions)."""
++    o = o.to(tl.bfloat16).to(tl.float32)
++    rstd = 1.0 / tl.sqrt(tl.sum(o * o, axis=0) / 64 + eps)
++    return o * rstd * tl.sigmoid(gate.to(tl.float32))
++
++
+ @cache_once
+ def _jit_module(sliding: bool) -> Module:
+     args = make_cpp_args(sliding, OCCUPANCY)

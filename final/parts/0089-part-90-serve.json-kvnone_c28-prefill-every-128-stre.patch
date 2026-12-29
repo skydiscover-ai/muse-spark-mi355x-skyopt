@@ -1,0 +1,31 @@
+From 31cd42140c334117227610526611ec9ccef9a11b Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:36 +0000
+Subject: [PATCH 089/103] part 90: serve.json kvnone_c28: prefill every 128,
+ stream-interval 40 with incremental streaming output
+
+Settings only (serve.json cell), exactly as measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index 5f10a46e..486ce529 100644
+--- a/serve.json
++++ b/serve.json
+@@ -151,10 +151,11 @@
+     "args": {
+       "max-running-requests": "12",
+       "cuda-graph-max-bs-decode": "12",
+-      "stream-interval": "20",
++      "stream-interval": "40",
+       "prefill-decode-interval": "128",
+       "swa-full-tokens-ratio": "0.4",
+-      "schedule-policy": "shortest-prefill-first"
++      "schedule-policy": "shortest-prefill-first",
++      "incremental-streaming-output": true
+     },
+     "env": {
+       "SGLANG_ENABLE_DFLASH_SWA_DRAFT_KV": "1"

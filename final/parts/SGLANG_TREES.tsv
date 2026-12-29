@@ -1,0 +1,105 @@
+part	sglang_tree	subject
+01	27266af18ab5a8fa82edc7b2515654bff3d861df	launch / serving glue, proof-line logging, Triton fast launch, scheduler / tokenizer / warmup
+02	39c17b01fc020e61433a33f10cdabf1a0b6cc471	integer custom all-gather, registered-pool collectives, input-pool guard
+03	96924c19cbb19b849dddbbafdc388c1c8f23297f	per-width GEMM picks (class R table), router bf16x3, GEMM dispatch replay
+04	5ebda649aa0cfd1e03999a64e73142541be3ad7a	verify / extend attention kernels and the fused QK-norm / RoPE / FP8 KV paths
+05	5c20d6ba79c1a0d8e7c7e26b08ddb5b82ab5e82b	DFlash fused sparse verify, selector, commit, draft-graph and conv paths
+06	57269c2ea321c7e7c4753c12cd03523995b4e77f	sharded MoE front / tail (moe_shard), compact / native A4 experts, routing front, prefill SP MoE glue
+07	3893384d83decd74b8244a2e790db3a62d7fe9e7	expert placement maps, replicated hot experts, --expert-map-dir / --expert-replicas
+08	0814539926f7c2b63e64eb655ad47413571d7dee	HiCache fixes: eviction backstop, lagged ready-ack sync, TP agreement, THP host pool
+09	eea80ffafd4d75d52193271d457d993e13176b65	collective swap (packed accept-pair sync, fused tail) + E-form rank-0 draw
+10	eea80ffafd4d75d52193271d457d993e13176b65	benchmark/ provenance tools, per-point serve.json cells
+12	2573e5996ba5cc026fe65de6534ae1e005d5a2b3	fill replicated-expert rows from their home rows after any load (dummy and sharded loaders included); the fill vote runs on the CPU group
+13	5e976f23bc470f92b98bae6d1be478310cddde2b	--load-format dummy initializes uint8 (MXFP4) parameters
+14	dfe7310099e2fc89316bf188b6ca7467ef5a93c1	scope every Muse Spark serving path to ROCm + Muse Spark (CUDA and other models unchanged) and log how the gate resolved
+15	dac7ff10f0ee080bc571a2978293b2cdeae0fe69	collective swap tail: fp fusion pinned on both chain-sampler launches with a bitwise on/off test; the selector transform uses the base's torch ops
+16	c9f4116027cdc56e8f99b303e79eafbd2d3b804c	enforce the aiter registered input pool split and its ownership; 8-rank byte-equality test of the registered collectives
+17	148c61c93a79be1920534266db6c02d0896b21b2	sparse verify keyed on temperature-scaled logits; window-only test; verify-reduce tile guard; output-buffer checks before raw-pointer launches
+18	50727fcb068700056491a4fae5742438944450d9	fused FP8 KV store tested against set_kv_buffer (overflow saturation disclosed); cached KV pointers invalidated on change
+19	db827f5ccbae60830d9b0c60eae61bdb022e6709	width-table picks: determinism enforced at load and in the replay test
+20	ecf8beb82560b04fcc32ee3a428c28da4d574401	one-time path lines instead of per-step counters; expert maps shipped once as package data; no run-internal names; class-R docstrings
+21	ecf8beb82560b04fcc32ee3a428c28da4d574401	test: the native-A4 prefill requantization equals the seed's compact-A4 requantization bit for bit
+22	ecf8beb82560b04fcc32ee3a428c28da4d574401	test the replicated-expert fill vote and that it never runs on the expert-parallel device group
+23	ecf8beb82560b04fcc32ee3a428c28da4d574401	serve.json cells of every counted record (c4 at 2 slots, c56 with the prefill delayer, c72 at 36 slots, c96 at 48 slots)
+24	ecf8beb82560b04fcc32ee3a428c28da4d574401	serve.json cell of the uncapped point measured on the PR tree (c40 at 40 slots with the host cache)
+25	a834efd0151e6f6c6acb11ab134db6e300605eb9	aiter backend pads the page-table storage tail (startup-fault fix, fix_pad)
+26	2325da43dad1e009d5264767f1dfe22df425b7b7	DFLASH draft KV pool on the hybrid-SWA target's sliding-window ids (SGLANG_ENABLE_DFLASH_SWA_DRAFT_KV, default off)
+27	2325da43dad1e009d5264767f1dfe22df425b7b7	serve.json kvnone_c28 enables the SWA-indexed DFLASH draft KV pool (SGLANG_ENABLE_DFLASH_SWA_DRAFT_KV=1)
+28	0a49a831ada343ee2624a0611f676362b9aa0ea6	C2 (w21): _qkv_epilogue K/V program split + hoisted loads in both decode kernels; fused_norm_residual load hoist
+29	f8e14ddd38823b13ba9f092f81da29f0c98960b1	C3 (w18): bf16_splitk_gemm block_m kwarg; the qkv call uses block_m=32 above 16 rows
+30	d7b0329b33807177c67958ad20d9e04c9ae10aeb	C4 (w13): full-layer short extends through aiter unified_attention_3d at BLOCK_M 32
+31	40fd7d64511a1174c3fdcbc6b74b762563c02156	C5' (w12): one-request full-layer verify (head-tile / head-partials split, load-first reduce)
+32	6b4b525ebb37edd79db2f6cd4aa76bce11e21234	C8' (w16 + w14): moe_shard_hip logit reduce + F3 tail
+33	e2466b1c3fca3a368f138b315ef8f8019dd27563	C9 (w22): HIP lm_head-tail selection with a load-time byte-identity self-check
+34	50fbddfc348b810245f51ec3914c17002e8159bb	C10 (w14): route_a4 v2, the same integer algorithm with fewer dependent LDS round trips
+35	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	C6-R v4 (w13): stream-K extend attention (class R)
+36	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json hicache_c48 prefill-decode-interval 64 (c48p64 cell)
+37	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c16 prefill-decode-interval 64 (c16p64 cell)
+38	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c24 spec-collective-swap on (c24csw cell)
+39	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c28 prefill-decode-interval 32 and swa-full-tokens-ratio 0.4 (c28p32r4 cell)
+40	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c12 prefill-decode-interval 128 (c12p128 cell)
+41	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c8 prefill-decode-interval 64 and spec-collective-swap on (c8p64 cell)
+42	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c20 prefill-decode-interval 48 and swa-full-tokens-ratio 0.4 (c20r4p48 cell)
+43	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json adds hicache_c72 (c72a record cell + swa-full-tokens-ratio 0.3 + prefill-decode-interval 16)
+44	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c10 prefill-decode-interval 32 (c10p32 cell)
+45	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c16 prefill-decode-interval 128 (c16p128 cell)
+46	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c28 prefill-decode-interval 128 (c28p128r4 cell)
+47	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json hicache_c64 prefill-decode-interval 24 (c64p24 cell)
+48	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json hicache_c48 prefill-decode-interval 48 and swa-full-tokens-ratio 0.3 (c48p48r3 cell)
+49	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json kvnone_c8 prefill-decode-interval 128 (c8p128 cell)
+50	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json adds hicache_c80 (c80m48a record cell)
+51	50b15a156f592bfb2b9b03ab8468c6dd29e94d8d	serve.json adds hicache_c40 (c40ua record cell + prefill-decode-interval 64)
+52	4bb63d5de8febe9de97d481f8d1c6ec56e8bcaec	C2' (w21): fused_norm_residual hoists only at <= 256 rows (removes C2's prefill FFN-boundary cost); bits unchanged
+53	d1ff9263f87247b242440b9c4dc99a392decb9fc	C9a (w22): lm_head_select v2.1 (+2 draft-graph data-movement cuts)
+54	f09abcce358e9ec163e40ef02e796cd037574534	C12 (w16): sptree2, the custom Ulysses all-to-all via the aiter registered pool (+ copy folds)
+55	b4b804c74b9c1b297d90ddd0aadd15aed3639e91	C14p (w06): one-time proof log when a curated fused-op rule applies
+56	f5111c60613ec16a26c7986c0db8caf7443dfbab	C15 (w22): exact verify-head GEMM pick at M24/32
+57	34703deb1cb3b0631b7e17d5659c15db911de2ce	C16 (w22): packed DFlash aux-hidden captures
+58	1b4645ed8858dd77dac38bd0cc8c5a49b5983531	C11 (w15): router bf16x3 path from 257 rows (ROUTER_BF16X3_MIN_M 1024 -> 257)
+59	6a7188a57637768a394316ab23428e8a8dd99060	C14 (w18): MI355X fused Triton op autotune rule (rms_norm_gate n_rows >= 65536)
+60	fbbbcda904f1de552836847f358e3e829525e63c	C15R (w22): verify-head width GEMM R rows at M8/16
+61	268017e82804f37fbf4097cd634d63a94fec4ab8	C17 (w12): l0 fused norm path
+62	9a26c3c7b82b4472e9127f95e32bb58d63e31ceb	C18 (w20): fix-ev, drop unconsumed stream-event records (WAR barrier already off on ROCm)
+63	4ece4a4ae91990a5dc6722aa93d578c9df5d5ba3	C19 (w17): one tagged broadcast launch per speculative TP sync pair (csw cells)
+64	22b4437e7aa8d8c161a9655ef72259bb81ebd549	C20 (w19): a16w16 tiles for the draft gate/up/down and O projection at decode widths, warm-up byte-identity gated
+65	22b4437e7aa8d8c161a9655ef72259bb81ebd549	serve.json adds kvnone_c6 (c6p128c6 cell: mrr/cgmb 2, si 20, spec-collective-swap, prefill-decode-interval 128)
+66	297bcce4a1ede770d8422eb19a8a17909addeaf2	swak (w12): SWA verify partials num_warps 2 -> 4, reduce 4 -> 1 (target-side)
+67	c911fec7dabcf6f12bca9c116c02ecd70f84215a	conv_proj (w19): DFlash draft conv projection on the tiled split-K GEMM at 8-16 rows (draft-side)
+68	7a6917208877c3e1884b318e99d9b1112d2fee35	integration log hunks: conv_proj ACTIVE line and the C6-R extend-attention call counter (no behavior change)
+69	7a6917208877c3e1884b318e99d9b1112d2fee35	serve.json all-env ROCM_QUICK_REDUCE_QUANTIZATION=NONE (settings)
+70	7a6917208877c3e1884b318e99d9b1112d2fee35	serve.json kvnone_c8 prefill-decode-interval 128 -> 64 (c8p64qn cell)
+71	7a6917208877c3e1884b318e99d9b1112d2fee35	serve.json kvnone_c20 prefill-decode-interval 48 -> 128 (c20r4p128qn cell)
+72	7a6917208877c3e1884b318e99d9b1112d2fee35	serve.json kvnone_c20 prefill-decode-interval 128 -> 64 (c20r4p64qn cell)
+73	39f286a4df29b90f34f762852389144d054c9aff	FIXA (w14): eviction-entry agreement, MAX-reduce the shortfalls before evict_for_alloc (HiCache one-sided agree fix)
+74	39f286a4df29b90f34f762852389144d054c9aff	serve.json hicache_c56 = the pr73c56p32 cell
+75	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c4 = the pr73c4p128wg cell
+76	39f286a4df29b90f34f762852389144d054c9aff	serve.json hicache_c64 = the c64p0pr73n2wg-1 cell
+77	39f286a4df29b90f34f762852389144d054c9aff	serve.json hicache_c56 = the c56p0pr73n2wg5-1 cell
+78	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c20 = the pr73c20r4m8p128 cell
+79	39f286a4df29b90f34f762852389144d054c9aff	serve.json hicache_c72 = the c72p0pr73n2wg5-1 cell
+80	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c20 = the pr79c20r4m6p128si40iso cell
+81	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c16 = the pr79c16p128si40iso cell
+82	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c16 = the pr79c16m3p128si40iso cell
+83	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c7 = the pr79c7m2p64si40 cell
+84	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c5 = the pr79c5si40iso cell
+85	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c20 = the pr79c20r4m5p128si40iso cell
+86	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c18 = the pr79c18m5p128si40iso cell
+87	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c17 = the pr79c17m5p128si40iso cell
+88	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c17 = the pr79c17m4p128si40iso cell
+89	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c4 = the pr79c4p128si40iso cell
+90	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c28 = the pr79c28p128r4si40iso cell
+91	39f286a4df29b90f34f762852389144d054c9aff	serve.json hicache_c88 = the pr79c88m48b cell
+92	39f286a4df29b90f34f762852389144d054c9aff	serve.json hicache_c72 = the pr79c72si40iso cell
+93	39f286a4df29b90f34f762852389144d054c9aff	serve.json hicache_c80 = the pr79c80m48si40iso cell
+94	39f286a4df29b90f34f762852389144d054c9aff	serve.json hicache_c88 = the pr79c88m48si40iso cell
+95	39f286a4df29b90f34f762852389144d054c9aff	serve.json kvnone_c4 = the pr79c4p128si40isoqd cell
+96	7c6e52f85b517f2d94c06b4801dfc6ecf2a7a82c	COMB8 twin: a16w16 O projection and DFlash draft down at 8-32 rows from a tile-contiguous weight copy (default off)
+97	a0539ea36a5598db0eedd1a9b5dc83f5a2926564	COMB8 L1: replicated target embedding for target verify and the DFlash draft block (default off)
+98	7052d7757f8926075eb7eebaa67a70595ae4bdce	COMB8 fc-SP: DFlash fc projection on the sequence-parallel token shard, with the exception-safe rank probe (default off)
+99	7052d7757f8926075eb7eebaa67a70595ae4bdce	serve.json kvnone_c7 = the c8hc7stacktl cell
+100	7052d7757f8926075eb7eebaa67a70595ae4bdce	serve.json kvnone_c5 = the c8hc5stacktl cell
+101	575b87a77b3c00d314b2b8b144881f43be82249c	COMB8 lowc 1: skip the overlap step's forward wait on a drained schedule stream (SGLANG_MUSE_SKIP_DRAINED_SCHED_WAIT, default off)
+102	575b87a77b3c00d314b2b8b144881f43be82249c	serve.json kvnone_c4 = the lowcc4p128si40isotls cell
+103	575b87a77b3c00d314b2b8b144881f43be82249c	serve.json kvnone_c6 = the c8hc6stacktl cell
+104	575b87a77b3c00d314b2b8b144881f43be82249c	serve.json kvnone_c10 = the c10b200stack cell
+0	23a381dac35f8025535abc9b7140277cfaf81cc5	the seed (stock SGLang from the image)

@@ -1,0 +1,131 @@
+From 125839c29adb861b742dac7932af6f2abbd1e85c Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:55 +0000
+Subject: [PATCH 067/103] part 68: log lines only: the conv-projection ACTIVE
+ line and the stream-K extend-attention call counter (no behavior change)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json                                    | 20 ++++++------
+ .../ops/muse_spark/extend_attention.py        | 32 +++++++++++++++++++
+ sglang/srt/models/dflash.py                   |  1 +
+ 3 files changed, 43 insertions(+), 10 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index 2ad2c373..b914288b 100644
+--- a/serve.json
++++ b/serve.json
+@@ -211,16 +211,6 @@
+     },
+     "env": {}
+   },
+-  "kvnone_c6": {
+-    "args": {
+-      "max-running-requests": "2",
+-      "cuda-graph-max-bs-decode": "2",
+-      "stream-interval": "20",
+-      "spec-collective-swap": true,
+-      "prefill-decode-interval": "128"
+-    },
+-    "env": {}
+-  },
+   "hicache_c80": {
+     "args": {
+       "hicache-write-policy": "write_back",
+@@ -230,5 +220,15 @@
+       "prefill-decode-interval": "0"
+     },
+     "env": {}
++  },
++  "kvnone_c6": {
++    "args": {
++      "max-running-requests": "2",
++      "cuda-graph-max-bs-decode": "2",
++      "stream-interval": "20",
++      "spec-collective-swap": true,
++      "prefill-decode-interval": "128"
++    },
++    "env": {}
+   }
+ }
+diff --git a/sglang/kernels/ops/muse_spark/extend_attention.py b/sglang/kernels/ops/muse_spark/extend_attention.py
+index c5dab133..e463c2af 100644
+--- a/sglang/kernels/ops/muse_spark/extend_attention.py
++++ b/sglang/kernels/ops/muse_spark/extend_attention.py
+@@ -7,7 +7,9 @@ across CUs merged from fp32 partials. Callers fall back to their own path whenev
+ 
+ from __future__ import annotations
+ 
++import atexit
+ import functools
++import time
+ from typing import TYPE_CHECKING, Optional
+ 
+ import logging
+@@ -43,6 +45,32 @@ def _num_cus(device_index: int) -> int:
+ 
+ 
+ _extend_hip_logged = False
++# Per-process (per-rank) path counts of this wrapper's calls, logged every _CALLS_REPORT_S and at exit: the path
++# lines above fire once (often in startup warmup), these show which kernel served the measured traffic.
++_calls = {"one-pass": 0, "stream-K": 0, "declined": 0}
++_CALLS_REPORT_S = 600.0
++_calls_reported_at: Optional[float] = None
++
++
++def _report_calls() -> None:
++    logging.getLogger(__name__).info(
++        "Muse extend attention calls since start: one-pass=%d stream-K=%d declined=%d",
++        _calls["one-pass"],
++        _calls["stream-K"],
++        _calls["declined"],
++    )
++
++
++def _count(path: str) -> None:
++    global _calls_reported_at
++    _calls[path] += 1
++    now = time.monotonic()
++    if _calls_reported_at is None:
++        _calls_reported_at = now
++        atexit.register(_report_calls)
++    elif now - _calls_reported_at >= _CALLS_REPORT_S:
++        _calls_reported_at = now
++        _report_calls()
+ _extend_sk_logged = False
+ 
+ 
+@@ -123,9 +151,11 @@ def muse_extend_attention_fp8(
+         and k_descale is not None
+         and v_descale is not None
+     ):
++        _count("declined")
+         return False
+     num_seqs = cu_seqlens_q.shape[0] - 1
+     if _worth_it(q.shape[0], num_seqs, q.device.index):
++        _count("one-pass")
+         global _extend_hip_logged
+         if not _extend_hip_logged:
+             _extend_hip_logged = True
+@@ -149,7 +179,9 @@ def muse_extend_attention_fp8(
+         or max_blocks * -(-max_kv // 64) < _SK_MIN_TILES
+         or q.shape[0] < _SK_MIN_TOKENS_PER_REQUEST * num_seqs
+     ):
++        _count("declined")
+         return False
++    _count("stream-K")
+     partials = _sk_workspace(q.device.index)
+     global _extend_sk_logged
+     if not _extend_sk_logged:
+diff --git a/sglang/srt/models/dflash.py b/sglang/srt/models/dflash.py
+index 9605e763..545a7cf4 100644
+--- a/sglang/srt/models/dflash.py
++++ b/sglang/srt/models/dflash.py
+@@ -659,6 +659,7 @@ class DFlashGroupedConv(nn.Module):
+         weight = self.kernel_projection.weight
+         tiled = self._tiled_projection(hidden_states) if _is_hip and hidden_states.is_cuda else None
+         if tiled is not None:
++            log_once("dflash_conv_proj_tiled", "DFlash conv_proj tiled split-K ACTIVE (rows=%d)", hidden_states.shape[0])  # integration log
+             projected = tiled_gemm(hidden_states, tiled, *weight.shape)
+         elif _is_hip and width_gemm_applies(hidden_states, weight):
+             projected = width_gemm(hidden_states, weight)

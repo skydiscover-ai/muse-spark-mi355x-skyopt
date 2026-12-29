@@ -1,0 +1,26 @@
+From 5ae5b69bf1f9a73b97f2c4154c63223474394bb4 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:53 +0000
+Subject: [PATCH 058/103] part 59: MI355X fused Triton op autotune rule
+ (rms_norm_gate n_rows >= 65536)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../fused_triton_ops/AMD_Instinct_MI355X.json             | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+ create mode 100644 sglang/srt/autotune_configs/fused_triton_ops/AMD_Instinct_MI355X.json
+
+diff --git a/sglang/srt/autotune_configs/fused_triton_ops/AMD_Instinct_MI355X.json b/sglang/srt/autotune_configs/fused_triton_ops/AMD_Instinct_MI355X.json
+new file mode 100644
+index 00000000..7ecec1c3
+--- /dev/null
++++ b/sglang/srt/autotune_configs/fused_triton_ops/AMD_Instinct_MI355X.json
+@@ -0,0 +1,8 @@
++{
++ "_metadata": {
++  "note": "Shape-keyed launch configs for the fused Triton ops on MI355X (first matching rule wins). rms_norm_gate: prefill-width output norm x sigmoid(gate) rows; measured at the 16k SP shape (262144 rows of 64, gate stride 2304), AUP MI350X: 22.7 vs 34.0 us; slower below 65536 rows. Row-reduction order differs from the default (class R; fp64-audited)."
++ },
++ "rms_norm_gate": [
++  {"when": {"n_rows_ge": 65536, "head_dim": 64, "has_norm": true, "has_gate": true, "has_weight": false}, "block_m": 64, "num_warps": 2}
++ ]
++}

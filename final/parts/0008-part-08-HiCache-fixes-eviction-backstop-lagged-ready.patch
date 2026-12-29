@@ -1,0 +1,2512 @@
+From d6072c8d4e4f2b53846d89f2c93aaa020756c6cd Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 31 Oct 2026 18:03:37 +0000
+Subject: [PATCH 008/103] part 08: HiCache fixes: eviction backstop, lagged
+ ready-ack sync, TP agreement, THP host pool
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../jit/csrc/kvcacheio/staged_write_back.cuh  |  30 +-
+ sglang/srt/environ.py                         |   5 +-
+ sglang/srt/managers/cache_controller.py       |  17 +
+ sglang/srt/mem_cache/lagged_count_sync.py     |  93 +++++
+ .../mem_cache/storage/mmap/mmap_allocator.py  | 168 +++++++-
+ sglang/srt/mem_cache/unified_radix_cache.py   | 298 +++++++++++++-
+ .../test_hicache_backstop_stream_ordered.py   | 376 ++++++++++++++++++
+ .../hicache/test_hicache_backup_agree.py      | 170 ++++++++
+ .../hicache/test_hicache_evict_backstop.py    |  60 +++
+ .../hicache/test_hicache_tp_agree.py          |  95 +++++
+ .../hicache/test_hicache_tp_agree_urc.py      | 212 ++++++++++
+ .../hicache/test_kvio_coalesce_writeback.py   |  98 +++++
+ .../test_unified_cache_no_hicache_evict.py    |  56 +++
+ .../mem_cache/test_environ_thp_populate.py    |  45 +++
+ .../mem_cache/test_lagged_count_sync.py       | 295 ++++++++++++++
+ .../mem_cache/test_thp_alloc_mmap.py          | 111 ++++++
+ 16 files changed, 2111 insertions(+), 18 deletions(-)
+ create mode 100644 sglang/srt/mem_cache/lagged_count_sync.py
+ create mode 100644 test/registered/hicache/test_hicache_backstop_stream_ordered.py
+ create mode 100644 test/registered/hicache/test_hicache_backup_agree.py
+ create mode 100644 test/registered/hicache/test_hicache_evict_backstop.py
+ create mode 100644 test/registered/hicache/test_hicache_tp_agree.py
+ create mode 100644 test/registered/hicache/test_hicache_tp_agree_urc.py
+ create mode 100644 test/registered/hicache/test_kvio_coalesce_writeback.py
+ create mode 100644 test/registered/hicache/test_unified_cache_no_hicache_evict.py
+ create mode 100644 test/registered/mem_cache/test_environ_thp_populate.py
+ create mode 100644 test/registered/mem_cache/test_lagged_count_sync.py
+ create mode 100644 test/registered/mem_cache/test_thp_alloc_mmap.py
+
+diff --git a/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh b/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+index 6cb8b16d..0b1e1f49 100644
+--- a/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
++++ b/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh
+@@ -61,6 +61,12 @@ inline auto call_cuda_memcpy_batch_async(
+ }
+ #endif
+ 
++// Host page rows allocated for one backup chunk arrive as sorted allocator
++// runs, so consecutive destination pages are usually contiguous in the pinned
++// host pool. Merging each run into a single cudaMemcpyAsync moves the same
++// bytes to the same addresses on the same stream (the staging source is
++// contiguous by construction), while collapsing ~1,500 page-sized copies into
++// tens of multi-MB DMAs.
+ inline void copy_page_first_pages_fallback(
+     const std::vector<tvm::ffi::TensorView>& src_ptrs,
+     std::vector<tvm::ffi::TensorView> dst_ptrs,
+@@ -81,12 +87,24 @@ inline void copy_page_first_pages_fallback(
+     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
+     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
+     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
+-    for (const auto page_offset : irange(num_pages)) {
+-      const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
+-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
+-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
+-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
++    const char* src_base = static_cast<const char*>(src_ptrs[tensor_id].data_ptr());
++    char* dst_base = static_cast<char*>(dst_ptrs[tensor_id].data_ptr());
++    int64_t page_offset = 0;
++    while (page_offset < num_pages) {
++      const int64_t first_row = dst_indices_ptr[page_offset * page_size];
++      // Destination offsets advance by exactly one page span per page when the
++      // leading slot index advances by page_size, so a run of such pages is one
++      // contiguous byte range on both sides.
++      int64_t run_pages = 1;
++      while (page_offset + run_pages < num_pages &&
++             dst_indices_ptr[(page_offset + run_pages) * page_size] == first_row + run_pages * page_size) {
++        ++run_pages;
++      }
++      const char* src_ptr = src_base + static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
++      char* dst_ptr = dst_base + static_cast<size_t>(first_row * dst_stride0 * elem_size);
++      RuntimeDeviceCheck(cudaMemcpyAsync(
++          dst_ptr, src_ptr, static_cast<size_t>(run_pages) * src_page_bytes, cudaMemcpyDeviceToHost, stream));
++      page_offset += run_pages;
+     }
+   }
+ }
+diff --git a/sglang/srt/environ.py b/sglang/srt/environ.py
+index 2f0aed79..966635cd 100644
+--- a/sglang/srt/environ.py
++++ b/sglang/srt/environ.py
+@@ -812,6 +812,8 @@ class Envs:
+     # "use_direct_io": false key in --hicache-storage-backend-extra-config.
+     SGLANG_HICACHE_NIXL_USE_DIRECT_IO = EnvBool(True)
+     SGLANG_HUGEPAGE_SIZE = EnvStr("")
++    # Host-pool THP populate mode: serial | parallel[:N] | lazy (mmap_allocator.py); unset = parallel
++    SGLANG_THP_POPULATE = EnvStr("parallel")
+ 
+     # ===================================================================
+     # KV-transfer staging and Mooncake transport
+@@ -1897,9 +1899,6 @@ class Envs:
+     SGLANG_MUSE_VERIFY_FULL_GQA = EnvBool(True)
+     # Triton extend: DFlash draft block (8 x 8 heads, 1 KV head, HD128) split-KV.
+     SGLANG_MUSE_DFLASH_SPLITKV = EnvBool(True)
+-    # Tiled 17..64-row GEMMs for the weight shapes the ROCm Muse Spark model
+-    # registers (O projection, MoE pooler, DFlash draft MLP).
+-    SGLANG_MUSE_DENSE_TILED = EnvBool(True)
+     # ROCm Muse Spark model (sglang.srt.rocm_muse_spark): fused QKV projection /
+     # QK norm / RoPE / FP8 cache write, QK norm / RoPE / cache write, unpooler +
+     # FFN-boundary fusion, compact A4 verify MoE, a4w4 prefill MoE, sequence-
+diff --git a/sglang/srt/managers/cache_controller.py b/sglang/srt/managers/cache_controller.py
+index 9abb9d72..34300d53 100644
+--- a/sglang/srt/managers/cache_controller.py
++++ b/sglang/srt/managers/cache_controller.py
+@@ -375,6 +375,9 @@ class HiCacheController:
+         self.load_fence_stream = None
+         self.write_fence_stream = None
+         self.ack_write_queue: List[HiCacheAck] = []
++        # Finish events of D->H writes whose acks were consumed without a host wait (the eviction backstop's
++        # stream-ordered path): a load-back H2D may read those host pages, so it waits for them on the GPU.
++        self._unobserved_write_events: list = []
+ 
+         self.l2_transfer_engine = L2TransferEngine(io_backend)
+ 
+@@ -990,6 +993,7 @@ class HiCacheController:
+             self.l2_transfer_engine.host_to_device_stream.wait_stream(
+                 self.load_fence_stream
+             )
++        self._wait_unobserved_writes(self.l2_transfer_engine.host_to_device_stream)
+ 
+         completion = self.l2_transfer_engine.submit_host_to_device(
+             self._l2_load_transfers(host_indices, device_indices, pool_transfers),
+@@ -1015,6 +1019,19 @@ class HiCacheController:
+         )
+         return producer_id
+ 
++    def note_unobserved_write(self, finish_event) -> None:
++        """A D->H write whose ack was consumed before its finish event was observed on the host."""
++        self._unobserved_write_events.append(finish_event)
++
++    def _wait_unobserved_writes(self, stream) -> None:
++        """Order ``stream`` after D->H writes consumed without a host wait (drops the ones already complete)."""
++        if not self._unobserved_write_events:
++            return
++        pending = [e for e in self._unobserved_write_events if not e.query()]
++        self._unobserved_write_events = pending
++        for e in pending:
++            stream.wait_event(e)
++
+     def evict_host(self, host_indices: torch.Tensor, backup_only: bool = True) -> int:
+         if not backup_only:
+             raise ValueError("Other eviction policies are not supported yet.")
+diff --git a/sglang/srt/mem_cache/lagged_count_sync.py b/sglang/srt/mem_cache/lagged_count_sync.py
+new file mode 100644
+index 00000000..0554f162
+--- /dev/null
++++ b/sglang/srt/mem_cache/lagged_count_sync.py
+@@ -0,0 +1,93 @@
++"""A MIN all-reduce of small host integer vectors whose result is consumed one scheduler step later.
++
++The HiCache radix cache agrees across TP ranks, every scheduler step, on how many write / load acks every rank has
++ready (so all ranks pop the same acks and their trees stay identical). The blocking all-reduce for that is a host
++barrier: a rank that reaches it first waits for the slowest rank's scheduler, every step. LaggedCountSync issues
++step k's reduction asynchronously and hands its result back at step k + 1, so the wait overlaps one step of host work.
++
++Rank consistency: every rank calls take() then issue() once per step in the same order (the caller's contract, as
++for the blocking collective), so every rank gets the result of the same reduction back at the same call. The counts
++issued at a step must exclude the ones take() just returned (those acks are popped this step). invalidate() drops
++the in-flight result (applied as zero counts) where the acks are consumed outside the counted path.
++
++Collective-count invariance: whether a step issues a reduction depends only on the reduced values (identical on every
++rank) and the steps since, never on rank-local state. In particular invalidate() only stops this rank from APPLYING
++the in-flight counts; the reduced values still drive the quiet-skip decision. A rank-local invalidate() (the HiCache
++write-back drain can run on a subset of ranks when a host allocation fails on some) therefore cannot make one rank
++issue one reduction more or fewer than the others, which would shift every later collective on the group (gloo then
++fails with a size mismatch, e.g. "8 vs 4" bytes, in the next unrelated all-reduce).
++"""
++
++from __future__ import annotations
++
++from typing import Any, List, Optional, Tuple
++
++import torch
++import torch.distributed as dist
++
++
++class LaggedCountSync:
++    """busy_index / quiet_steps (optional): value busy_index of the issued vectors is minus a rank's count of
++    in-flight work; after an agreement in which no rank had any, the next quiet_steps steps issue nothing (next_step()
++    says so on every rank alike), so an idle system pays one reduction per quiet_steps + 1 steps."""
++
++    def __init__(self, group, busy_index: Optional[int] = None, quiet_steps: int = 0) -> None:
++        self.group = group
++        self.busy_index = busy_index
++        self.quiet_steps = quiet_steps
++        self._pending: Optional[Tuple[Any, torch.Tensor, Any]] = None
++        self._invalid = False
++        self._global_busy = True
++        self._quiet = 0
++
++    def next_step(self) -> Tuple[Optional[Tuple[List[int], Any]], bool]:
++        """take(), plus whether this step should issue() (False only in a quiet stretch). Every rank gets the same
++        answer: it depends on the agreed values and on the steps since that agreement only."""
++        reduced = self._finish()
++        previous = reduced[:2] if reduced is not None and reduced[2] else None
++        if self.busy_index is None or self.quiet_steps <= 0:
++            return previous, True
++        if reduced is not None:
++            # the reduced values, applied or not: the same on every rank, even after a rank-local invalidate()
++            self._global_busy = -reduced[0][self.busy_index] > 0
++            skip = not self._global_busy
++            self._quiet = 1 if skip else 0
++        else:
++            skip = 0 < self._quiet <= self.quiet_steps
++            self._quiet = self._quiet + 1 if skip else 0
++        return previous, not skip
++
++    def take(self) -> Optional[Tuple[List[int], Any]]:
++        """Complete the previous step's reduction: (its reduced values, its stamp), or None on the first step and
++        after invalidate(). Call once per step, then issue() this step's counts."""
++        reduced = self._finish()
++        return reduced[:2] if reduced is not None and reduced[2] else None
++
++    def issue(self, local: List[int], stamp: Any = None) -> None:
++        """Start this step's MIN reduction of `local` (counts NOT covered by the values take() just returned)."""
++        assert self._pending is None, "take() the previous reduction first"
++        tensor = torch.tensor(local, dtype=torch.int64, device="cpu")
++        work = dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.group, async_op=True)
++        self._pending = (work, tensor, stamp)
++
++    def invalidate(self) -> None:
++        """The in-flight result must not be applied (its counts may refer to acks consumed since)."""
++        self._invalid = True
++
++    def drain(self) -> None:
++        """Complete the in-flight reduction without applying it (shutdown, or before a blocking path)."""
++        self._invalid = True
++        self._finish()
++
++    def _finish(self) -> Optional[Tuple[List[int], Any, bool]]:
++        """Complete the in-flight reduction: (reduced values, stamp, whether this rank may apply them), or None if
++        none was issued. Whether one was issued is rank-invariant; the third field is rank-local."""
++        if self._pending is None:
++            self._invalid = False
++            return None
++        work, tensor, stamp = self._pending
++        self._pending = None
++        work.wait()
++        valid = not self._invalid
++        self._invalid = False
++        return [int(v) for v in tensor.tolist()], stamp, valid
+diff --git a/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py b/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py
+index 1e966e4d..ea41ac14 100644
+--- a/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py
++++ b/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py
+@@ -1,3 +1,4 @@
++import time
+ import ctypes
+ import ctypes.util
+ import functools
+@@ -36,6 +37,25 @@ except OSError:
+ 
+ # MAP_POPULATE is in Python's mmap module only since 3.11.
+ _MAP_POPULATE = getattr(mmap, "MAP_POPULATE", 0x08000)
++_MADV_HUGEPAGE = 14
++_THP_ALIGN = 2 * 1024 * 1024
++_thp_logged = False
++_thp_capability = None
++
++
++def _probe_thp_capability() -> bool:
++    """Capability gate (PR rule: default-on behind capability, no enabling
++    env): anon-THP via madvise must be available. Cached once per process."""
++    global _thp_capability
++    if _thp_capability is None:
++        try:
++            with open("/sys/kernel/mm/transparent_hugepage/enabled") as f:
++                mode = f.read()
++            _thp_capability = ("[madvise]" in mode or "[always]" in mode) and _libc is not None
++        except OSError:
++            _thp_capability = False
++    return _thp_capability
++_THP_POPULATE_MODES = ("serial", "parallel", "lazy")
+ # MAP_HUGETLB and MAP_HUGE_* are Linux-specific and not in Python's mmap module.
+ _MAP_HUGETLB = 0x40000
+ _MAP_HUGE_2MB = 21 << 26  # 0x1400000
+@@ -109,8 +129,114 @@ def _alloc_hugepage(n_bytes: int, alloc_bytes: int, extra_flags: int) -> ctypes.
+     return array
+ 
+ 
++def _alloc_thp(n_bytes: int, alloc_bytes: int) -> ctypes.Array:
++    """Anonymous PRIVATE mmap backed by transparent huge pages (madvise THP).
++
++    No hugetlbfs reservation needed (works with THP 'madvise' mode and no
++    root). MAP_POPULATE is deliberately absent: populating before the
++    MADV_HUGEPAGE hint would fault 4 KB pages; instead MADV_POPULATE_WRITE
++    runs after the hint, so the mapping is both THP-backed and fully
++    pre-faulted - satisfying the same pinning-safety requirement as the
++    MAP_SHARED+MAP_POPULATE plain path (fully populated private anonymous
++    memory has no COW or late-fault race). Over-allocates one 2 MiB stripe so
++    the returned region is 2 MiB-aligned; munmap of the full mapping fires
++    via weakref.finalize when the wrapping tensor is freed.
++
++    MAP_PRIVATE is safe here: the mmap-backed host pool is process-local by
++    design - HostTensorAllocator retains no fd/handle, the plain path's
++    MAP_SHARED|MAP_ANONYMOUS has no fd either (attachable by nobody, only
++    fork-inheritable, and no fork inherits the pool), and cross-process
++    pools use the separate ShmHostTensorAllocator/alloc_shm path which
++    returns and retains fds for passing. So THP's MAP_PRIVATE removes no
++    capability the plain path actually provides.
++    """
++    global _thp_logged
++    map_bytes = alloc_bytes + _THP_ALIGN
++    ptr = _libc.mmap(
++        None,
++        map_bytes,
++        mmap.PROT_READ | mmap.PROT_WRITE,
++        mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
++        -1,
++        0,
++    )
++    if ptr is None or ptr == _MAP_FAILED:
++        errno = ctypes.get_errno()
++        raise OSError(errno, os.strerror(errno))
++    aligned = (ptr + _THP_ALIGN - 1) & ~(_THP_ALIGN - 1)
++    def _madv(addr, length, advice):
++        rc = _libc.madvise(ctypes.c_void_p(addr), ctypes.c_size_t(length), advice)
++        if rc != 0:
++            errno = ctypes.get_errno()
++            _libc.munmap(ctypes.c_void_p(ptr), map_bytes)
++            raise OSError(errno, os.strerror(errno))
++
++    _madv(aligned, alloc_bytes, _MADV_HUGEPAGE)
++    # Populate mode (SGLANG_THP_POPULATE override; the default is below):
++    #   serial     one MADV_POPULATE_WRITE over the region (two passes total
++    #              with registration; +105-130 s at c16 scale, 3 pools/rank).
++    #   parallel:N N threads each POPULATE_WRITE a 2 MiB-aligned stripe
++    #              (madvise releases the GIL; page-clearing parallelizes).
++    #   lazy       skip the populate pass: MADV_HUGEPAGE is already set, so
++    #              cudaHostRegister's write-faulting gup allocates THP pages
++    #              directly - one pass over memory instead of two. Pinning
++    #              safety holds: registration populates AND pins every page
++    #              before any use, same post-register state as serial.
++    # Default = parallel with N from this process's CPU allowance (the same
++    # derive-from-cpus pattern as the rayon pool); serial/lazy stay as tested
++    # overrides. PR rule: no feature-shaping env needed in the recipe.
++    mode_raw = (envs.SGLANG_THP_POPULATE.get() or "parallel").strip().lower()
++    mode, _, arg = mode_raw.partition(":")
++    if mode not in _THP_POPULATE_MODES:
++        logger.warning("Unrecognized SGLANG_THP_POPULATE=%r; using serial.", mode_raw)
++        mode, arg = "serial", ""
++    t0 = time.monotonic()
++    if mode == "serial":
++        _madv(aligned, alloc_bytes, _MADV_POPULATE_WRITE)
++    elif mode == "parallel":
++        try:
++            _avail = len(os.sched_getaffinity(0))
++        except (AttributeError, OSError):
++            _avail = os.cpu_count() or 8
++        nthreads = max(1, min(int(arg) if arg.isdigit() else _avail, 32))
++        stripe = ((alloc_bytes // nthreads) // _THP_ALIGN + 1) * _THP_ALIGN
++        spans = []
++        off = 0
++        while off < alloc_bytes:
++            spans.append((aligned + off, min(stripe, alloc_bytes - off)))
++            off += stripe
++        from concurrent.futures import ThreadPoolExecutor
++
++        with ThreadPoolExecutor(max_workers=nthreads) as ex:
++            rcs = list(
++                ex.map(
++                    lambda sp: _libc.madvise(
++                        ctypes.c_void_p(sp[0]), ctypes.c_size_t(sp[1]), _MADV_POPULATE_WRITE
++                    ),
++                    spans,
++                )
++            )
++        for (addr_i, len_i), rc in zip(spans, rcs):
++            if rc != 0:
++                _madv(addr_i, len_i, _MADV_POPULATE_WRITE)  # serial retry, raises on failure
++    # lazy: no populate here; registration faults the pages in as THP.
++    populate_s = time.monotonic() - t0
++    array = (ctypes.c_uint8 * n_bytes).from_address(aligned)
++    weakref.finalize(array, _libc.munmap, ctypes.c_void_p(ptr), map_bytes)
++    if not _thp_logged:
++        _thp_logged = True
++        logger.info(
++            "THP host pool active: %.1f GiB mapped PRIVATE+MADV_HUGEPAGE, "
++            "populate=%s (%.1f s)",
++            alloc_bytes / (1 << 30),
++            mode_raw,
++            populate_s,
++        )
++    return array
++
++
+ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+-    """Allocate a host tensor via anonymous mmap. Set SGLANG_HUGEPAGE_SIZE=2MB or 1GB for hugepages.
++    """Allocate a host tensor via anonymous mmap. Set SGLANG_HUGEPAGE_SIZE=2MB or 1GB for hugetlbfs pages, or THP for transparent huge pages (no reserved pool needed).
+ 
+     MAP_SHARED + MAP_POPULATE are both required so cudaHostRegister pins real,
+     pre-faulted physical pages (otherwise pinning can race with COW or page
+@@ -121,6 +247,12 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+     # Re-read per call (not cached) so that envs.SGLANG_HUGEPAGE_SIZE.override()
+     # works correctly in tests.
+     hugepage_size = (envs.SGLANG_HUGEPAGE_SIZE.get() or "").strip().upper()
++    if not hugepage_size and _probe_thp_capability():
++        # Default-ON behind the capability gate (PR rule); the env is an
++        # override only: 2MB/1GB (hugetlbfs), THP (force), OFF (stock).
++        hugepage_size = "THP"
++    if hugepage_size == "OFF":
++        hugepage_size = ""
+     n_bytes = math.prod(dims) * torch.empty([], dtype=dtype).element_size()
+ 
+     if hugepage_size == "":
+@@ -129,9 +261,11 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+         page_size, extra_flags = 2 * 1024 * 1024, _MAP_HUGETLB | _MAP_HUGE_2MB
+     elif hugepage_size == "1GB":
+         page_size, extra_flags = 1024 * 1024 * 1024, _MAP_HUGETLB | _MAP_HUGE_1GB
++    elif hugepage_size == "THP":
++        page_size, extra_flags = _THP_ALIGN, None  # transparent huge pages (madvise)
+     else:
+         logger.warning(
+-            "Unrecognized SGLANG_HUGEPAGE_SIZE=%r; expected '2MB' or '1GB'. "
++            "Unrecognized SGLANG_HUGEPAGE_SIZE=%r; expected '2MB', '1GB' or 'THP'. "
+             "Falling back to plain page-size mmap.",
+             envs.SGLANG_HUGEPAGE_SIZE.get(),
+         )
+@@ -139,6 +273,26 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+ 
+     alloc_bytes = math.ceil(n_bytes / page_size) * page_size
+ 
++    if extra_flags is None:  # THP mode
++        if _libc is None:
++            logger.error(
++                "THP mmap requested but libc.so.6 could not be loaded; "
++                "falling back to plain mmap. SGLANG_HUGEPAGE_SIZE=THP ignored."
++            )
++        else:
++            try:
++                array = _alloc_thp(n_bytes, alloc_bytes)
++                return torch.frombuffer(
++                    array, dtype=dtype, count=math.prod(dims)
++                ).reshape(dims)
++            except OSError as e:
++                logger.error(
++                    "THP mmap failed (%s); falling back to plain mmap. "
++                    "SGLANG_HUGEPAGE_SIZE=THP ignored.",
++                    e,
++                )
++        alloc_bytes = math.ceil(n_bytes / mmap.PAGESIZE) * mmap.PAGESIZE
++
+     if extra_flags:
+         if _libc is None:
+             logger.error(
+@@ -176,6 +330,16 @@ def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.
+     and closing it when they are done.
+     """
+     hugepage_size = (envs.SGLANG_HUGEPAGE_SIZE.get() or "").strip().upper()
++    if not hugepage_size and _probe_thp_capability():
++        # Same capability default as alloc_mmap (PR rule) - both knob
++        # readers must resolve identically when the env is unset.
++        hugepage_size = "THP"
++    if hugepage_size == "OFF":
++        hugepage_size = ""
++    if hugepage_size == "THP":
++        # anon-THP does not apply to a NAMED shared mapping: take the plain
++        # shm path silently (no warn) - byte-identical to stock for shm users.
++        hugepage_size = ""
+     n_bytes = math.prod(dims) * torch.empty([], dtype=dtype).element_size()
+ 
+     # Note: hugepages are not directly supported with /dev/shm mmap files
+diff --git a/sglang/srt/mem_cache/unified_radix_cache.py b/sglang/srt/mem_cache/unified_radix_cache.py
+index e5b0e1f6..c065e954 100644
+--- a/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -63,6 +63,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+     PPPrefetchDecision,
+     PrefetchOperation,
+ )
++from sglang.srt.mem_cache.lagged_count_sync import LaggedCountSync
+ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+ from sglang.srt.mem_cache.radix_cache import RadixKey
+ from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
+@@ -113,6 +114,7 @@ from sglang.srt.observability.metrics_collector import (
+ )
+ from sglang.srt.runtime_context import get_memory, get_model, get_observability
+ from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
++from sglang.srt.utils.active_log import log_active
+ from sglang.srt.utils.common import ceil_align
+ from sglang.srt.utils.poll_timer import PollTimer
+ 
+@@ -152,6 +154,9 @@ COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
+ }
+ 
+ 
++# Steps the lagged ready-ack agreement stays silent after it saw no in-flight HiCache op on any rank.
++_READY_SYNC_QUIET_STEPS = 8
++
+ logger = logging.getLogger(__name__)
+ 
+ 
+@@ -313,6 +318,10 @@ class UnifiedRadixCache(BasePrefixCache):
+         # constructs the pipeline collaborator (None = cache mode).
+         self.host_memory_mode = "cache"
+         self.buffer_pipeline: Optional[BufferModePipeline] = None
++        # Write-policy flags read on shared paths (device eviction, load-back)
++        # under EVERY cache config, HiCache or not; init_hicache overrides them.
++        self.evict_backstop = False
++        self.load_back_threshold = 10
+         # Write-side dedupe: beliefs about what storage already holds, so
+         # re-inserts of hot prefixes skip the redundant backup.
+         self.storage_existence_cache = StorageExistenceCache()
+@@ -335,12 +344,43 @@ class UnifiedRadixCache(BasePrefixCache):
+             "l1l2_miss_tokens": 0,
+         }
+ 
++        # Chosen at the first agreement: the cache controller only exists after init_hicache().
++        self._lagged_ready_sync = None
++        self._lagged_ready_sync_chosen = False
+         self.reset()
+         logger.info(
+             f"Init Unified Radix Cache. Components: {self.tree_components}. "
+             f"Tree Core: {type(self.tree_core).__name__}"
+         )
+ 
++    def _make_lagged_ready_sync(self) -> Optional[LaggedCountSync]:
++        """The per-step ready-ack agreement runs one step lagged (LaggedCountSync) where it is a single MIN
++        all-reduce over one group: no storage backend, no PP, no cache linker. Elsewhere the blocking path stays."""
++        if (
++            self.cache_controller is None
++            or self.enable_storage
++            or self.linker is not None
++            or self.pp_size > 1
++        ):
++            return None
++        groups = [
++            g
++            for g in (self.attn_cp_group, self.attn_tp_group)
++            if g is not None and torch.distributed.get_world_size(group=g) > 1
++        ]
++        if not groups and self.tp_world_size > 1:
++            groups = [self.tp_group]
++        if len(groups) != 1:
++            return None
++        # value 4 of the issued vector is minus the rank's in-flight HiCache op count (quiet skip)
++        return LaggedCountSync(groups[0], busy_index=4, quiet_steps=_READY_SYNC_QUIET_STEPS)
++
++    def _invalidate_lagged_ready_sync(self) -> None:
++        # Acks are about to be consumed outside the counted path: the in-flight counts may refer to them. Every rank
++        # reaches the out-of-band paths at the same point (they agree like the trees do), so every rank drops it.
++        if self._lagged_ready_sync is not None:
++            self._lagged_ready_sync.invalidate()
++
+     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
+         reduced = False
+         for group in (self.attn_cp_group, self.attn_tp_group):
+@@ -409,12 +449,16 @@ class UnifiedRadixCache(BasePrefixCache):
+ 
+     def _reset_full(self) -> None:
+         """Full reset: destroy entire tree and all state."""
++        if getattr(self, "_lagged_ready_sync", None) is not None:
++            self._lagged_ready_sync.drain()
+         self.tree_core.reset()
+         self.session_refs.reset()
+ 
+         # Reset Controller.
+         self.session.slots.clear()
+         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
++        # Write acks consumed by the stream-ordered eviction backstop, logged once their copy has finished.
++        self._deferred_write_ack_metrics: list[HiCacheAck] = []
+         self.ongoing_load_back: dict[int, _OngoingLoadBack] = {}
+         self.enable_storage = False
+         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
+@@ -551,6 +595,11 @@ class UnifiedRadixCache(BasePrefixCache):
+             self.cache_controller is not None
+             and self.cache_controller.write_policy == "write_back"
+         )
++        self.evict_backstop = evict_backstop_for_policy(
++            self.cache_controller.write_policy
++            if self.cache_controller is not None
++            else None
++        )
+         # Pre-seed the logical dropped-tokens series.
+         if self.metrics_collector is not None and self.cache_controller is not None:
+             reasons = ["host_pressure"]
+@@ -881,7 +930,9 @@ class UnifiedRadixCache(BasePrefixCache):
+     ) -> Optional[BackupKV]:
+         """Evict one device leaf, consuming its step result; returns the
+         deferred write-back BackupKV when one must run before the demote."""
+-        result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
++        result = self.tree_core.evict_device_leaf(
++            node_id, self.is_write_back or self.evict_backstop
++        )
+         self._free_values(result.device_frees, result.host_frees)
+         if self._tracks_write_through_unbacked_evictions():
+             self._record_dropped_tokens(
+@@ -891,6 +942,38 @@ class UnifiedRadixCache(BasePrefixCache):
+         self._accumulate_tracker(tracker, result.tracker)
+         return result.backup_kv
+ 
++    def _hicache_tp_agree(self, ok: bool) -> bool:
++        """Agree a cache-affecting boolean across TP (and PP) ranks; no-op for
++        single-rank runs. Scheduler thread only (writing_check's sync plumbing).
++        Raises on divergence - failing loudly beats silently forking the
++        per-rank radix trees (mismatched #cached-token -> mismatched collective
++        shapes -> watchdog hang)."""
++        if self.tp_world_size <= 1 and self.pp_size <= 1:
++            return ok
++
++        def _reduce_min(flags: torch.Tensor) -> None:
++            if self.host_memory_mode == "buffer_only" and self.pp_size > 1:
++                self._all_reduce_attn_groups(flags, torch.distributed.ReduceOp.MIN)
++            else:
++                self._all_reduce(flags, torch.distributed.ReduceOp.MIN)
++
++        return agree_cache_decision(_reduce_min, ok)
++
++    def _reserve_host_for_backup(self, action: BackupKV) -> None:
++        """Deterministically free host KV space for a deferred demote BEFORE
++        the rank-local alloc (mirrors the SWA/Mamba write-back reservation):
++        host LRU eviction is tree-driven, so agreeing trees reserve
++        identically and the subsequent alloc succeeds or fails together."""
++        pool = self.host_pool_group.get_pool(PoolName.KV)
++        if pool is None:
++            return
++        needed = 0
++        for node_id in action.node_ids:
++            device_value, _ = self.tree_core.build_backup_spec(node_id)
++            needed += int(device_value.numel())
++        if needed and pool.available_size() < needed:
++            self.evict_host(needed)
++
+     def _demote(self, node_id: NodeId, tracker: dict[ComponentType, int]) -> None:
+         """Demote a backed-up node, consuming its step result."""
+         result = self.tree_core.demote(node_id)
+@@ -993,11 +1076,22 @@ class UnifiedRadixCache(BasePrefixCache):
+                         backup_kv = self._evict_device_leaf(node_id, tracker)
+                     if node_id is not None and backup_kv is not None:
+                         # Deferred demote: run the D->H backup, demote only on success.
++                        # Two rank-desync guards (lead 14:25): (1) reserve host
++                        # space via the tree-driven LRU FIRST (mirrors the
++                        # SWA/Mamba write-back reservation), so agreeing trees
++                        # reserve identically and the alloc succeeds or fails
++                        # together; (2) AGREE the outcome across TP/PP ranks -
++                        # a rank-local host-alloc result must never fork the
++                        # per-rank radix trees (the TP-desync hang class).
++                        self._reserve_host_for_backup(backup_kv)
+                         written = self._execute_and_commit_kv_backup(
+                             backup_kv, write_back=True
+                         )
+-                        if written > 0:
+-                            self.writing_check(write_back=True)
++                        if self._hicache_tp_agree(written > 0):
++                            if self._stream_ordered_write_back_ok():
++                                self._writing_check_write_back_stream_ordered()
++                            else:
++                                self.writing_check(write_back=True)
+                             self._demote(node_id, tracker)
+                         elif self._drop_subtree_no_host(node_id, tracker):
+                             logger.warning(
+@@ -1371,7 +1465,16 @@ class UnifiedRadixCache(BasePrefixCache):
+             if self.linker is not None:
+                 self.linker.offload_nodes(action.node_ids)
+             else:
+-                self._execute_and_commit_kv_backup(action)
++                written = self._execute_and_commit_kv_backup(action)
++                if self.buffer_pipeline is None:
++                    # Write-through backups are tree-driven (every rank applies
++                    # this action at the same point), but the host allocation
++                    # is rank-local: agree the outcome so a subset failure
++                    # cannot leave ranks with different write-through acks
++                    # (writing_check MIN-agrees the ready COUNT and pops the
++                    # ack queues by position). Divergence raises, as on the
++                    # eviction paths. Buffer mode never host-backs-up here.
++                    self._hicache_tp_agree(written > 0)
+         else:
+             raise AssertionError(f"unhandled CacheAction: {type(action).__name__}")
+ 
+@@ -1611,18 +1714,45 @@ class UnifiedRadixCache(BasePrefixCache):
+         loop runs for leaves, reusable by component evictors ahead of an
+         internal-state tombstone. Returns True once the backup is committed.
+         """
++        # Every rank reaches this call at the same point, but the drains below
++        # are rank-local (ongoing_write_through and the host allocation result
++        # can differ across ranks): drop the in-flight lagged ready count here
++        # on every rank, so the out-of-band consumption keeps the
++        # invalidate-on-every-rank contract of LaggedCountSync.
++        self._invalidate_lagged_ready_sync()
+         # An auxiliary backup may already cover this node under another ack.
+         # Finish it before building a new transfer and claiming ack ownership.
+         if self.ongoing_write_through:
+-            self.writing_check(write_back=True)
++            self._drain_write_back()
+         written = self._execute_and_commit_kv_backup(
+             BackupKV(node_ids=[node_id]), write_back=True
+         )
+-        if written == 0:
++        # Agree the outcome across TP/PP ranks, as the eviction loop's leaf
++        # path does: a host allocation that failed on a subset of ranks must
++        # not leave some ranks with a committed backup and an extra ack (the
++        # ack queues are popped by position, so a rank could finish a
++        # different node's write-through). Divergence raises
++        # (agree_cache_decision), the same fail-loudly policy as the leaf path.
++        if not self._hicache_tp_agree(written > 0):
+             return False
+-        self.writing_check(write_back=True)
++        self._drain_write_back()
+         return True
+ 
++    def _drain_write_back(self) -> None:
++        """writing_check(write_back=True), through the stream-ordered drain where GPU streams order every reader of
++        the written bytes (the same gate as the eviction loop's leaf path): the component (SWA-window / Mamba-state)
++        evictors free device state right after this backup, and those frees are fenced by the stream waits the drain
++        enqueues instead of a host wait behind the in-flight forward."""
++        if self._stream_ordered_write_back_ok():
++            self._writing_check_write_back_stream_ordered()
++            if not _component_backup_so_logged:
++                _component_backup_so_logged.append(True)
++                logger.info(
++                    "HiCache component write-back backup: stream-ordered drain ACTIVE (no host wait in SWA/Mamba evictors)"
++                )
++        else:
++            self.writing_check(write_back=True)
++
+     def buffer_backup_pending(self, node_id: NodeId) -> bool:
+         """Whether a buffer-mode write of ``node_id`` is queued, staged or
+         awaiting its storage ack (see ``BufferModePipeline.backup_pending``)."""
+@@ -3301,6 +3431,12 @@ class UnifiedRadixCache(BasePrefixCache):
+         hicache_write_policy: Optional[str] = None,
+     ) -> tuple[bool, str]:
+         """Attach (enable) the HiCache storage backend at runtime."""
++        if self._lagged_ready_sync is not None:
++            # A storage backend needs the blocking agreement (it reduces its queue sizes too): finish the in-flight
++            # lagged reduction and choose again at the next agreement.
++            self._lagged_ready_sync.drain()
++        self._lagged_ready_sync = None
++        self._lagged_ready_sync_chosen = False
+         if self._storage_attachment is None:
+             return (
+                 False,
+@@ -3350,6 +3486,16 @@ class UnifiedRadixCache(BasePrefixCache):
+         self,
+     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
+         cc = self.cache_controller
++        if not self._lagged_ready_sync_chosen:
++            # Same state on every rank at the first call, so every rank makes the same choice.
++            self._lagged_ready_sync = self._make_lagged_ready_sync()
++            self._lagged_ready_sync_chosen = True
++            logger.info(
++                "HiCache ready-ack agreement: %s",
++                "lagged one step (async all-reduce)" if self._lagged_ready_sync is not None else "blocking",
++            )
++        if self._lagged_ready_sync is not None:
++            return self._sync_hicache_ready_counts_lagged(cc)
+         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
+         extra_pool_names = tuple(extra_release_queues) if self.enable_storage else ()
+         if cc is None or (self.pp_rank > 0 and self.host_memory_mode != "buffer_only"):
+@@ -3406,6 +3552,44 @@ class UnifiedRadixCache(BasePrefixCache):
+             extra_pool_names,
+         )
+ 
++    def _sync_hicache_ready_counts_lagged(
++        self, cc
++    ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
++        """_sync_hicache_ready_counts with the agreement one step late: this step's counts are reduced in the
++        background and the previous step's reduction is applied now. Acks counted ready then are still at the head of
++        their queues (only this path pops them, or the queue's consumer invalidated the count), so popping the agreed
++        number is safe; the reclaim-digest check applies to the digest of the step that was reduced."""
++        previous, issue = self._lagged_ready_sync.next_step()
++        write_count = load_count = 0
++        if previous is not None:
++            values, reduced_digest = previous
++            assert values[2] == reduced_digest and values[3] == -reduced_digest, (
++                "write_back duplicate-reclaim victims diverged across TP ranks"
++            )
++            write_count, load_count = values[0], values[1]
++        if issue:
++            # The agreed acks (ready on every rank when counted) are popped right after this; count only the ones
++            # past them.
++            digest = self.tree_core.write_back_duplicate_reclaim_digest
++            busy = (
++                len(self.ongoing_write_through)
++                + len(self.ongoing_load_back)
++                + len(cc.ack_write_queue)
++                + len(cc.ack_load_queue)
++            )
++            self._lagged_ready_sync.issue(
++                [
++                    self._count_ready_acks(cc.ack_write_queue) - write_count,
++                    self._count_ready_acks(cc.ack_load_queue) - load_count,
++                    digest,
++                    -digest,
++                    -busy,
++                ],
++                stamp=digest,
++            )
++        log_active("HiCache ready-ack sync lagged one step (async all-reduce)", write_count + load_count)
++        return write_count, load_count, (), ()
++
+     def writing_check(
+         self, write_back: bool = False, finish_count: Optional[int] = None
+     ) -> None:
+@@ -3415,6 +3599,7 @@ class UnifiedRadixCache(BasePrefixCache):
+             return
+ 
+         if write_back:
++            self._invalidate_lagged_ready_sync()
+             # Blocking: submit what is still queued, then wait for every ack.
+             cc.start_writing(wait_for_forward=True)
+             while self.ongoing_write_through:
+@@ -3428,7 +3613,9 @@ class UnifiedRadixCache(BasePrefixCache):
+                 assert len(self.ongoing_write_through) == 0
+             return
+ 
++        self._flush_deferred_write_ack_metrics()
+         if finish_count is None:
++            self._invalidate_lagged_ready_sync()
+             # Every rank must enter the all_reduce below; ongoing_write_through can
+             # diverge across ranks (e.g. write_backup returning 0 on a subset).
+             finish_count = 0
+@@ -3449,6 +3636,64 @@ class UnifiedRadixCache(BasePrefixCache):
+             self._log_write_ack_metrics(ack)
+             finish_count -= 1
+ 
++    def _stream_ordered_write_back_ok(self) -> bool:
++        """Capability for the eviction backstop's stream-ordered drain: GPU streams order every reader of the
++        written bytes (overlap scheduling's forward stream fence is set), no buffer pipeline, and no storage
++        backend (whose host-side threads read host pages and need the host to observe the copy)."""
++        cc = self.cache_controller
++        return (
++            cc is not None
++            and cc.write_fence_stream is not None
++            and self.buffer_pipeline is None
++            and not self.enable_storage
++            and hasattr(cc, "note_unobserved_write")
++        )
++
++    def _writing_check_write_back_stream_ordered(self) -> None:
++        """writing_check(write_back=True) without the host wait.
++
++        The same writes are submitted (fenced behind the in-flight forward, as before) and every queued ack is
++        consumed in the same order with the same bookkeeping; what changes is WHO waits for the copy: instead of
++        the scheduler thread blocking on each finish event (which stalls it until the in-flight forward and the
++        copy are done), the device-side readers wait. The scheduler stream and the forward stream (forward N+1
++        is ordered behind the scheduler stream) wait on each finish event, so the evicted pages the demote frees
++        are reused only after the copy read them; load-back H2D waits on them before reading the now host-backed
++        pages (cache_controller._wait_unobserved_writes). Metrics that need the finished events are logged later.
++        """
++        cc = self.cache_controller
++        invalidate = getattr(self, "_invalidate_lagged_ready_sync", None)
++        if invalidate is not None:  # an async ready-count agreement must not count acks consumed here
++            invalidate()
++        cc.start_writing(wait_for_forward=True)
++        streams = [torch.cuda.current_stream()]
++        if cc.write_fence_stream is not None and cc.write_fence_stream != streams[0]:
++            streams.append(cc.write_fence_stream)
++        while self.ongoing_write_through:
++            for ack in cc.ack_write_queue:
++                for stream in streams:
++                    stream.wait_event(ack.finish_event)
++                cc.note_unobserved_write(ack.finish_event)
++                for ack_id in ack.node_ids:
++                    if ack_id in self.ongoing_write_through:
++                        self._finish_write_through_ack(ack_id)
++                self._deferred_write_ack_metrics.append(ack)
++            cc.ack_write_queue.clear()
++            assert len(self.ongoing_write_through) == 0
++        if not _stream_ordered_backstop_logged:
++            _stream_ordered_backstop_logged.append(True)
++            logger.info("HiCache eviction backstop: stream-ordered write-back drain ACTIVE (no host wait per leaf)")
++
++    def _flush_deferred_write_ack_metrics(self) -> None:
++        if not self._deferred_write_ack_metrics:
++            return
++        rest = []
++        for ack in self._deferred_write_ack_metrics:
++            if ack.finish_event.query():
++                self._log_write_ack_metrics(ack)
++            else:
++                rest.append(ack)
++        self._deferred_write_ack_metrics = rest
++
+     def _log_write_ack_metrics(self, ack: HiCacheAck) -> None:
+         """Record D->H backup volume and duration for a completed write ack."""
+         if self.metrics_collector is None:
+@@ -3470,6 +3715,7 @@ class UnifiedRadixCache(BasePrefixCache):
+         if cc is None:
+             return
+         if finish_count is None:
++            self._invalidate_lagged_ready_sync()
+             # Every rank must enter the all_reduce below; ongoing_load_back can
+             # diverge across ranks.
+             finish_count = 0
+@@ -3908,3 +4154,41 @@ class UnifiedRadixCache(BasePrefixCache):
+ 
+     def dfs_weight_order(self, node_handles: Sequence[NodeId]) -> list[int]:
+         return self.tree_core.dfs_weight_order(node_handles)
++
++
++# The stream-ordered backstop drain logs its active line once per process.
++_stream_ordered_backstop_logged: list = []
++_component_backup_so_logged: list = []
++
++def evict_backstop_for_policy(write_policy: Optional[str]) -> bool:
++    """Whether device eviction backs an unbacked leaf up before destroying it.
++
++    write_through_selective leaves first-hit nodes unbacked (it skips their D2H
++    write); without the backstop, device eviction drops them and their prefixes
++    are re-prefilled. The backstop runs the write_back deferred-demote path for
++    exactly those leaves, so selective keeps its write savings without the
++    recompute. write_back already defers every backup, and plain write_through
++    has no unbacked leaves, so neither changes.
++    """
++    return write_policy == "write_through_selective"
++
++
++def agree_cache_decision(all_reduce_min, ok: bool) -> bool:
++    """TP-wide agreement on a cache-affecting boolean (rank-desync guard).
++
++    ``all_reduce_min`` MIN-reduces a CPU int32 tensor across the participating
++    ranks. Returns the agreed value when every rank saw the same ``ok``;
++    raises RuntimeError on divergence (e.g. a host-pool alloc that failed on a
++    subset of ranks) so the per-rank radix trees can never silently fork -
++    the TP-desync hang class (mismatched #cached-token ->
++    mismatched collective shapes -> NCCL watchdog)."""
++    flags = torch.tensor([1 if ok else 0, 0 if ok else 1], dtype=torch.int32)
++    all_reduce_min(flags)
++    min_ok = int(flags[0])
++    max_ok = 1 - int(flags[1])
++    if min_ok != max_ok:
++        raise RuntimeError(
++            "hicache cache-affecting decision diverged across ranks "
++            f"(this rank: {ok}); refusing to desync the prefix cache"
++        )
++    return bool(min_ok)
+diff --git a/test/registered/hicache/test_hicache_backstop_stream_ordered.py b/test/registered/hicache/test_hicache_backstop_stream_ordered.py
+new file mode 100644
+index 00000000..14ecee96
+--- /dev/null
++++ b/test/registered/hicache/test_hicache_backstop_stream_ordered.py
+@@ -0,0 +1,376 @@
++"""HiCache eviction backstop: the stream-ordered write-back drain (no host wait per evicted leaf).
++
++* Bookkeeping equals the blocking writing_check(write_back=True): the same acks are consumed in the same order,
++  ongoing_write_through ends empty, the same nodes finish; metrics are logged once the copies have finished.
++* Ordering (the exactness argument): after the drain, work enqueued on the scheduler stream, on the forward stream
++  and (via _wait_unobserved_writes) on the load-back H2D stream runs only after the D->H copy -- so a forward that
++  overwrites the freed device pages right after the demote cannot corrupt the host copy, and a load-back cannot read
++  the host pages before they are written. Checked with a deliberately slow copy.
++* Capability: buffer pipeline, storage backend, or no forward-stream fence -> the blocking path.
++
++One GPU: python3 -m pytest -q test/registered/hicache/test_hicache_backstop_stream_ordered.py
++"""
++
++import types
++
++import pytest
++import torch
++
++from sglang.srt.managers.cache_controller import HiCacheAck
++from sglang.srt.managers.cache_controller import HiCacheController as _CTRL
++from sglang.srt.mem_cache import unified_radix_cache as urc
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=90, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++SLOW = 200_000_000  # torch.cuda._sleep cycles: ~0.1 s, far longer than the host-side drain
++
++
++class _CC:
++    """Stand-in cache controller: start_writing launches a slow D->H copy of ``src`` into pinned ``dst``."""
++
++    def __init__(self, src, dst, n_acks=2, slow=True):
++        self.d2h = torch.cuda.Stream()
++        self.h2d = torch.cuda.Stream()
++        self.write_fence_stream = torch.cuda.Stream()
++        self.src, self.dst, self.slow, self.n_acks = src, dst, slow, n_acks
++        self.ack_write_queue = []
++        self._unobserved_write_events = []
++        self.started = 0
++
++    # the controller's real methods
++    note_unobserved_write = _CTRL.note_unobserved_write
++    _wait_unobserved_writes = _CTRL._wait_unobserved_writes
++
++    def start_writing(self, *, wait_for_forward=False):
++        self.started += 1
++        if wait_for_forward:
++            self.d2h.wait_stream(self.write_fence_stream)
++        for i in range(self.n_acks):
++            start, finish = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++            with torch.cuda.stream(self.d2h):
++                start.record()
++                if self.slow and i == 0:
++                    torch.cuda._sleep(SLOW)
++                self.dst.copy_(self.src, non_blocking=True)
++                finish.record()
++            self.ack_write_queue.append(HiCacheAck(start, finish, node_ids=[10 + i], num_tokens=4, timing_enabled=True))
++
++
++def _cache(cc):
++    c = object.__new__(urc.UnifiedRadixCache)
++    c.tree_core = types.SimpleNamespace(enable_storage=False)  # enable_storage is a tree_core property
++    c._lagged_ready_sync = None  # URC.__init__ state the drains touch (lagged ready-ack sync, 6125a893)
++    c._lagged_ready_sync_chosen = False
++    c.tp_world_size = c.pp_size = 1  # single-rank stand-in: dde8e234f's backup agree (_hicache_tp_agree) reads these
++    c.cache_controller = cc
++    c.buffer_pipeline = None
++    c.enable_storage = False
++    c.metrics_collector = None
++    c.ongoing_write_through = {10 + i: None for i in range(cc.n_acks)}
++    c._deferred_write_ack_metrics = []
++    c.finished = []
++
++    def finish(ack_id):
++        c.ongoing_write_through.pop(ack_id)
++        c.finished.append(ack_id)
++
++    c._finish_write_through_ack = finish
++    logged = []
++    c._log_write_ack_metrics = lambda ack: logged.append(ack.node_ids[0])
++    c.logged = logged
++    return c
++
++
++def _data(n=1 << 20):
++    src = torch.arange(n, device="cuda", dtype=torch.int32)
++    dst = torch.zeros(n, dtype=torch.int32, pin_memory=True)
++    return src, dst
++
++
++def test_bookkeeping_matches_blocking_path():
++    src, dst = _data()
++    a, b = _cache(_CC(src, dst, slow=False)), _cache(_CC(src, dst.clone().pin_memory(), slow=False))
++    a.writing_check(write_back=True)  # stock blocking drain
++    b._writing_check_write_back_stream_ordered()
++    torch.cuda.synchronize()
++    assert a.finished == b.finished == [10, 11]
++    assert not a.ongoing_write_through and not b.ongoing_write_through
++    assert not a.cache_controller.ack_write_queue and not b.cache_controller.ack_write_queue
++    assert a.logged == [10, 11] and b.logged == []  # deferred until the copies are observed
++    b._flush_deferred_write_ack_metrics()
++    assert b.logged == [10, 11] and not b._deferred_write_ack_metrics
++
++
++def test_freed_pages_overwritten_after_drain_keep_the_host_copy():
++    src, dst = _data()
++    expect = src.cpu()
++    cc = _CC(src, dst)
++    c = _cache(cc)
++    c._writing_check_write_back_stream_ordered()  # returns while the slow copy is still running
++    assert cc._unobserved_write_events and not cc._unobserved_write_events[0].query()  # still copying
++    # demote -> the pages are free -> forward N+1 (forward stream) and the scheduler stream overwrite them
++    with torch.cuda.stream(cc.write_fence_stream):
++        src.fill_(-1)
++    torch.cuda.synchronize()
++    assert torch.equal(dst, expect)
++
++
++def test_scheduler_stream_overwrite_is_ordered_too():
++    src, dst = _data()
++    expect = src.cpu()
++    cc = _CC(src, dst)
++    c = _cache(cc)
++    c._writing_check_write_back_stream_ordered()
++    src.fill_(-2)  # current (scheduler) stream
++    torch.cuda.synchronize()
++    assert torch.equal(dst, expect)
++
++
++def test_load_back_waits_for_unobserved_writes():
++    src, dst = _data()
++    cc = _CC(src, dst)
++    c = _cache(cc)
++    c._writing_check_write_back_stream_ordered()
++    assert cc._unobserved_write_events
++    staged = torch.empty_like(src)
++    cc._wait_unobserved_writes(cc.h2d)
++    with torch.cuda.stream(cc.h2d):
++        staged.copy_(dst, non_blocking=True)  # the load-back reads the host pages
++    torch.cuda.synchronize()
++    assert torch.equal(staged.cpu(), src.cpu())
++    cc._wait_unobserved_writes(cc.h2d)  # completed events are dropped
++    assert not cc._unobserved_write_events
++
++
++def test_capability_gate():
++    src, dst = _data(16)
++    c = _cache(_CC(src, dst, slow=False))
++    assert c._stream_ordered_write_back_ok()
++    c.enable_storage = True
++    assert not c._stream_ordered_write_back_ok()
++    c.enable_storage = False
++    c.buffer_pipeline = object()
++    assert not c._stream_ordered_write_back_ok()
++    c.buffer_pipeline = None
++    c.cache_controller.write_fence_stream = None
++    assert not c._stream_ordered_write_back_ok()
++    c.cache_controller = None
++    assert not c._stream_ordered_write_back_ok()
++    torch.cuda.synchronize()
++
++
++def test_control_overwrite_before_the_copy_corrupts():
++    """Sensitivity control: an overwrite that lands BEFORE the D->H copy reads the freed device pages -- the schedule
++    the drain's stream waits rule out by ordering every overwrite after the copy -- corrupts the host copy, so the
++    `dst == expect` checks of the ordering tests above detect a missing wait. Deterministic on any GPU (the earlier
++    form left the overwrite unordered and relied on it overtaking a slow copy on another stream; where the two streams
++    share a hardware queue it never does): the copy is fenced behind the overwrite, and the events prove the race was
++    provoked -- the overwrite completed before the copy started."""
++    src, dst = _data()
++    expect = src.cpu()
++    cc = _CC(src, dst)
++    overwritten = torch.cuda.Event(enable_timing=True)
++    with torch.cuda.stream(cc.write_fence_stream):
++        src.fill_(-1)
++        overwritten.record()
++    cc.start_writing(wait_for_forward=True)  # the copy waits on the fence stream, so it reads the overwritten pages
++    torch.cuda.synchronize()
++    assert overwritten.elapsed_time(cc.ack_write_queue[0].start_event) >= 0.0  # overwrite done before the copy began
++    assert not torch.equal(dst, expect)
++    assert bool((dst == -1).all())
++
++
++_FINISH_IDS: set = set()  # ack finish events of the paged stand-in (kept alive so ids stay unique)
++_KEEP: list = []
++
++
++class _PagedCC(_CC):
++    """Stand-in controller over a paged device KV pool and a pinned host pool: start_writing gathers the queued
++    device pages into host slots on the D->H stream (optionally behind a slow kernel), one ack per queued leaf."""
++
++    def __init__(self, dev_pool, host_pool):
++        super().__init__(dev_pool, host_pool, n_acks=0, slow=False)
++        self.pending = []  # (node_id, device pages, first host slot, slow cycles)
++
++    def start_writing(self, *, wait_for_forward=False):
++        if wait_for_forward and self.write_fence_stream is not None:  # as the real controller
++            self.d2h.wait_stream(self.write_fence_stream)
++        for node_id, pages, slot, cycles in self.pending:
++            start, finish = torch.cuda.Event(), torch.cuda.Event()
++            with torch.cuda.stream(self.d2h):
++                start.record()
++                if cycles:
++                    torch.cuda._sleep(cycles)
++                staged = self.src.index_select(0, pages)
++                self.dst[slot : slot + pages.numel()].copy_(staged, non_blocking=True)
++                staged.record_stream(self.d2h)
++                finish.record()
++            _FINISH_IDS.add(id(finish))
++            _KEEP.append(finish)
++            self.ack_write_queue.append(HiCacheAck(start, finish, node_ids=[node_id]))
++        self.pending.clear()
++
++
++def test_stress_control_without_waits_detects_corruption(monkeypatch):
++    """Sensitivity control for the stress case: with every stream wait removed, the same burst corrupts KV bytes."""
++    finish_ids = _FINISH_IDS
++    real = torch.cuda.Stream.wait_event
++
++    def wait_unless_ack(self, event):  # drop only the waits on ack finish events (the fence's wait_stream stays)
++        if id(event) not in finish_ids:
++            real(self, event)
++
++    monkeypatch.setattr(torch.cuda.Stream, "wait_event", wait_unless_ack)
++    with pytest.raises(AssertionError, match="corrupted"):
++        test_stress_eviction_burst_with_immediate_page_reuse()
++
++
++def test_stress_eviction_burst_with_immediate_page_reuse():
++    """A forced eviction burst: per leaf, forward N writes its pages (forward stream, random delay), the backstop
++    backs them up (slow D->H fenced behind the forward), the no-wait drain runs, and the demoted pages are reused
++    AT ONCE by forward N+1 (forward stream) and by scheduler-stream writes; earlier leaves are loaded back into
++    reserved pages on the H2D stream. Every host copy must hold exactly the forward-N bytes of its leaf and every
++    loaded-back page exactly the host copy -- any missing wait shows up as corrupted KV bytes."""
++    g = torch.Generator().manual_seed(7)
++    n_pages, width, leaf_pages, leaves = 2048, 512, 16, 96
++    dev_pool = torch.zeros((n_pages + leaves * leaf_pages, width), dtype=torch.int32, device="cuda")
++    host_pool = torch.zeros((leaves * leaf_pages, width), dtype=torch.int32, pin_memory=True)
++    cc = _PagedCC(dev_pool, host_pool)
++    c = _cache(cc)
++    c.ongoing_write_through = {}
++    expect, loads = {}, []
++    for k in range(leaves):
++        pages = torch.randperm(n_pages, generator=g)[:leaf_pages].cuda()
++        val = torch.randint(-(2**31), 2**31 - 1, (leaf_pages, width), generator=g, dtype=torch.int32)
++        with torch.cuda.stream(cc.write_fence_stream):  # forward N writes the leaf's KV
++            torch.cuda._sleep(int(torch.randint(0, 20_000_000, (1,), generator=g)))
++            dev_pool.index_copy_(0, pages, val.cuda(non_blocking=False))
++        expect[k] = val
++        slot = k * leaf_pages
++        cc.pending.append((k, pages, slot, int(torch.randint(0, 40_000_000, (1,), generator=g))))
++        c.ongoing_write_through[k] = None
++        c._writing_check_write_back_stream_ordered()
++        # demote -> reuse at once: forward N+1 and the scheduler stream overwrite the freed pages
++        with torch.cuda.stream(cc.write_fence_stream):
++            dev_pool.index_fill_(0, pages, -7)
++        dev_pool.index_fill_(0, pages[: leaf_pages // 2], -9)
++        if k % 3 == 2:  # load an earlier (possibly still copying) leaf back into reserved pages
++            j = int(torch.randint(0, k + 1, (1,), generator=g))
++            cc._wait_unobserved_writes(cc.h2d)
++            with torch.cuda.stream(cc.h2d):  # every tensor the H2D work uses is made on the H2D stream
++                dst_pages = torch.arange(leaf_pages, device="cuda") + n_pages + len(loads) * leaf_pages
++                staged = host_pool[j * leaf_pages : (j + 1) * leaf_pages].cuda(non_blocking=True)
++                dev_pool.index_copy_(0, dst_pages, staged)
++                staged.record_stream(cc.h2d)
++            loads.append((j, dst_pages))
++    torch.cuda.synchronize()
++    assert c.finished == list(range(leaves)) and not c.ongoing_write_through
++    for k, val in expect.items():
++        assert torch.equal(host_pool[k * leaf_pages : (k + 1) * leaf_pages], val), f"host copy of leaf {k} corrupted"
++    for j, dst_pages in loads:
++        assert torch.equal(dev_pool.index_select(0, dst_pages).cpu(), expect[j]), f"load-back of leaf {j} corrupted"
++
++
++def _component_backup_cache(slow=True):
++    """A cache shell whose backup_node_for_write_back runs one slow paged D->H copy (the SWA-window evictor's shape)."""
++    import time as _t  # noqa: F401
++
++    n_pages, width, leaf_pages = 512, 512, 16
++    dev_pool = torch.randint(-(2**31), 2**31 - 1, (n_pages, width), dtype=torch.int32, device="cuda")
++    host_pool = torch.zeros((leaf_pages, width), dtype=torch.int32, pin_memory=True)
++    cc = _PagedCC(dev_pool, host_pool)
++    c = _cache(cc)
++    c.ongoing_write_through = {}
++    pages = torch.randperm(n_pages)[:leaf_pages].cuda()
++    expect = dev_pool.index_select(0, pages).cpu()
++
++    def execute_and_commit(action, write_back=False):
++        cc.pending.append((7, pages, 0, SLOW if slow else 0))
++        c.ongoing_write_through[7] = None
++        return leaf_pages
++
++    c._execute_and_commit_kv_backup = execute_and_commit
++    return c, cc, dev_pool, host_pool, pages, expect
++
++
++def test_component_backup_uses_the_stream_ordered_drain():
++    """backup_node_for_write_back (SWA-window / Mamba-state evictors) no longer waits on the host behind the copy;
++    the device state the evictor frees right after is reused safely (forward + scheduler streams wait on the copy)."""
++    import time as _t
++
++    c, cc, dev_pool, host_pool, pages, expect = _component_backup_cache()
++    t0 = _t.perf_counter()
++    assert c.backup_node_for_write_back(7)
++    host_ms = (_t.perf_counter() - t0) * 1e3
++    assert host_ms < 30.0, f"backup_node_for_write_back blocked the host {host_ms:.1f} ms"
++    assert c.finished == [7] and not c.ongoing_write_through
++    with torch.cuda.stream(cc.write_fence_stream):  # finish_swa_state_eviction frees -> forward N+1 reuses
++        dev_pool.index_fill_(0, pages, -7)
++    dev_pool.index_fill_(0, pages[:4], -9)  # scheduler-stream reuse
++    torch.cuda.synchronize()
++    assert torch.equal(host_pool, expect)
++
++
++def test_component_backup_blocking_without_the_gate():
++    c, cc, dev_pool, host_pool, pages, expect = _component_backup_cache(slow=False)
++    c.cache_controller.write_fence_stream = None  # no forward fence -> stock blocking drain
++    calls = []
++    c.writing_check = lambda write_back=False: calls.append(write_back) or c.__class__.writing_check(c, write_back=write_back)
++    assert c.backup_node_for_write_back(7)
++    assert calls == [True]
++    torch.cuda.synchronize()
++    assert torch.equal(host_pool, expect)
++
++
++def test_component_backup_pre_drain_with_an_ongoing_slow_ack():
++    """Entry with an ack already in flight (the 'finish prior acks before claiming ownership' pre-drain): both the
++    prior slow copy and the component backup's copy land intact while the device pages are reused at once."""
++    import time as _t
++
++    c, cc, dev_pool, host_pool, pages, expect = _component_backup_cache()
++    # a prior write-through ack still copying another set of pages into its own host slots
++    prior_pages = torch.randperm(dev_pool.shape[0])[:16].cuda()
++    prior_host = torch.zeros((16, dev_pool.shape[1]), dtype=torch.int32, pin_memory=True)
++    prior_expect = dev_pool.index_select(0, prior_pages).cpu()
++    prior_cc = _PagedCC(dev_pool, prior_host)
++    prior_cc.d2h, prior_cc.write_fence_stream = cc.d2h, cc.write_fence_stream
++    prior_cc.pending.append((3, prior_pages, 0, SLOW))
++    prior_cc.start_writing(wait_for_forward=True)
++    cc.ack_write_queue.extend(prior_cc.ack_write_queue)
++    c.ongoing_write_through[3] = None
++    t0 = _t.perf_counter()
++    assert c.backup_node_for_write_back(7)
++    assert (_t.perf_counter() - t0) * 1e3 < 30.0
++    assert c.finished == [3, 7] and not c.ongoing_write_through  # the prior ack finishes first (same order)
++    with torch.cuda.stream(cc.write_fence_stream):
++        dev_pool.index_fill_(0, pages, -7)
++        dev_pool.index_fill_(0, prior_pages, -7)
++    torch.cuda.synchronize()
++    assert torch.equal(host_pool, expect)
++    assert torch.equal(prior_host, prior_expect)
++
++
++def test_load_back_right_after_a_component_backup():
++    """A load-back of the just-backed-up node (H2D after _wait_unobserved_writes) reads exactly the backed-up bytes even
++    though the copy is still running when the load is issued and the source pages are reused meanwhile."""
++    c, cc, dev_pool, host_pool, pages, expect = _component_backup_cache()
++    assert c.backup_node_for_write_back(7)
++    with torch.cuda.stream(cc.write_fence_stream):
++        dev_pool.index_fill_(0, pages, -7)  # freed device state reused
++    cc._wait_unobserved_writes(cc.h2d)
++    with torch.cuda.stream(cc.h2d):
++        staged = host_pool.cuda(non_blocking=True)
++        dst = torch.empty_like(staged)
++        dst.copy_(staged)
++        staged.record_stream(cc.h2d)
++    torch.cuda.synchronize()
++    assert torch.equal(dst.cpu(), expect)
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/hicache/test_hicache_backup_agree.py b/test/registered/hicache/test_hicache_backup_agree.py
+new file mode 100644
+index 00000000..3e6ee156
+--- /dev/null
++++ b/test/registered/hicache/test_hicache_backup_agree.py
+@@ -0,0 +1,170 @@
++"""UnifiedRadixCache.backup_node_for_write_back (the SWA / Mamba component evictors' synchronous backup) on 8 CPU gloo
++ranks, with the cache's own TP-agreement helper (agree_cache_decision) and LaggedCountSync, the rest stubbed.
++
++The c32 v9y2z2 crash (2026-10-29): this helper drained write-back on a subset of ranks (a host allocation that failed
++on some ranks, or an in-flight write-through on some), so only those ranks invalidated the lagged ready-count
++reduction, and the next collective on the TP group mismatched (gloo "8 vs 4"). Checked here, per scripted step
++(rank-consistent schedule, then one lagged-sync step and a blocking int32 MIN, like the scheduler loop):
++* all ranks back up -> every rank returns True and drains its ack;
++* no rank backs up -> every rank returns False, no ack left anywhere;
++* the backup fails on ONE rank -> every rank raises (the agreement's fail-loudly policy, as on the eviction loop's leaf
++  path) instead of some ranks keeping a committed backup and an extra ack;
++* an in-flight write-through on one rank only -> the lagged reduction is still invalidated on every rank;
++* the write-through BackupKV cache action (_apply_cache_action): all ok / none to write pass, a one-rank host
++  allocation failure raises on every rank.
++After every step the lagged sync's issue decisions and the blocking MIN stay aligned on all ranks (no gloo error).
++"""
++
++import datetime
++import json
++import os
++import tempfile
++import unittest
++
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=120, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++WORLD = 8
++
++
++def setUpModule():  # unified_radix_cache initializes the device at import (the collectives here are CPU gloo)
++    if not torch.cuda.is_available():
++        raise unittest.SkipTest("unified_radix_cache needs a visible GPU to import")
++
++
++class _FakeCache:
++    """The attributes / methods backup_node_for_write_back touches; the agreement and lagged sync are the real ones."""
++
++    def __init__(self, rank):
++        from sglang.srt.mem_cache.lagged_count_sync import LaggedCountSync
++
++        self.rank = rank
++        self.ongoing_write_through = {}
++        self._lagged_ready_sync = LaggedCountSync(None, busy_index=1, quiet_steps=3)
++        self.script_written = 0
++        self.drains = 0
++        self.next_ack = 0
++        self.linker = None
++        self.buffer_pipeline = None
++
++    def _invalidate_lagged_ready_sync(self):
++        self._lagged_ready_sync.invalidate()
++
++    def _hicache_tp_agree(self, ok):
++        from sglang.srt.mem_cache.unified_radix_cache import agree_cache_decision
++
++        return agree_cache_decision(lambda t: dist.all_reduce(t, op=dist.ReduceOp.MIN), ok)
++
++    def _execute_and_commit_kv_backup(self, action, write_back=False):
++        if self.script_written > 0:
++            self.ongoing_write_through[self.next_ack] = action.node_ids
++            self.next_ack += 1
++        return self.script_written
++
++    def _drain_write_back(self):
++        self._invalidate_lagged_ready_sync()  # as writing_check(write_back=True) does
++        self.ongoing_write_through.clear()
++        self.drains += 1
++
++
++def _rank_main(rank, init_file, out_dir):
++    from sglang.srt.mem_cache.unified_radix_cache import BackupKV, UnifiedRadixCache
++
++    dist.init_process_group(
++        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD, timeout=datetime.timedelta(seconds=30)
++    )
++    cache = _FakeCache(rank)
++    # (name, written per rank, in-flight write-through on these ranks before the call)
++    steps = [
++        ("idle", None, ()),
++        ("all_ok", [16] * WORLD, ()),
++        ("idle", None, ()),
++        ("all_fail", [0] * WORLD, ()),
++        ("idle", None, ()),
++        ("one_fails", [16 if r != 3 else 0 for r in range(WORLD)], ()),
++        ("idle", None, ()),
++        ("inflight_on_one", [16] * WORLD, (5,)),
++        ("idle", None, ()),
++        ("wt_all_ok", [16] * WORLD, ()),
++        ("wt_none", [0] * WORLD, ()),
++        ("wt_one_fails", [16 if r != 6 else 0 for r in range(WORLD)], ()),
++        ("idle", None, ()),
++        ("idle", None, ()),
++    ]
++    log, error = [], None
++    try:
++        for i, (name, written, inflight) in enumerate(steps):
++            entry = {"step": i, "name": name}
++            if written is not None:
++                if rank in inflight:
++                    cache.ongoing_write_through[-1 - i] = ["older"]
++                cache.script_written = written[rank]
++                try:
++                    if name.startswith("wt_"):  # the write-through BackupKV cache action
++                        UnifiedRadixCache._apply_cache_action(cache, BackupKV(node_ids=[i]))
++                        entry["ret"] = None
++                    else:
++                        entry["ret"] = UnifiedRadixCache.backup_node_for_write_back(cache, i)
++                except RuntimeError as e:
++                    entry["raised"] = "diverged" in str(e)
++                entry["ongoing_left"] = len(cache.ongoing_write_through)
++                cache.ongoing_write_through.clear()  # the next scenario starts clean
++            # one scheduler step: the lagged ready-count exchange (idle: busy 0), then a blocking MIN
++            _, issue = cache._lagged_ready_sync.next_step()
++            entry["issue"] = bool(issue)
++            if issue:
++                cache._lagged_ready_sync.issue([0, 0], stamp=i)
++            flag = torch.tensor([1, rank], dtype=torch.int32)
++            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
++            if int(flag[1]) != 0:
++                raise RuntimeError(f"step {i}: the blocking MIN paired with a different collective")
++            log.append(entry)
++        cache._lagged_ready_sync.drain()
++    except Exception as e:  # noqa: BLE001 (gloo mismatch / timeout: report it to the parent)
++        error = f"{type(e).__name__}: {str(e)[:200]}"
++    with open(os.path.join(out_dir, f"r{rank}.json"), "w") as f:
++        json.dump({"log": log, "error": error}, f)
++    if error is None:
++        dist.destroy_process_group()
++
++
++class TestHiCacheBackupAgree(unittest.TestCase):
++    def test_component_backup_agrees_and_keeps_collectives_aligned(self):
++        with tempfile.TemporaryDirectory() as d:
++            ctx = mp.start_processes(
++                _rank_main, args=(os.path.join(d, "init"), d), nprocs=WORLD, join=False, start_method="spawn"
++            )
++            ctx.join(timeout=120)
++            for p in ctx.processes:
++                if p.is_alive():
++                    p.kill()
++            res = []
++            for r in range(WORLD):
++                path = os.path.join(d, f"r{r}.json")
++                self.assertTrue(os.path.exists(path), f"rank {r} wrote no result (hung or aborted)")
++                with open(path) as f:
++                    res.append(json.load(f))
++        for r, out in enumerate(res):
++            self.assertIsNone(out["error"], f"rank {r}: {out['error']}")
++            self.assertEqual([e["issue"] for e in out["log"]], [e["issue"] for e in res[0]["log"]],
++                             f"rank {r}: lagged-sync issue decisions diverged")  # fmt: skip
++            by = {e["name"] + str(e["step"]): e for e in out["log"]}
++            self.assertIs(by["all_ok1"]["ret"], True)
++            self.assertEqual(by["all_ok1"]["ongoing_left"], 0)
++            self.assertIs(by["all_fail3"]["ret"], False)
++            self.assertEqual(by["all_fail3"]["ongoing_left"], 0)
++            self.assertTrue(by["one_fails5"].get("raised"), f"rank {r}: a one-rank backup failure must raise everywhere")
++            self.assertIs(by["inflight_on_one7"]["ret"], True)
++            self.assertEqual(by["inflight_on_one7"]["ongoing_left"], 0)
++            self.assertNotIn("raised", by["wt_all_ok9"])
++            self.assertNotIn("raised", by["wt_none10"])
++            self.assertTrue(by["wt_one_fails11"].get("raised"), f"rank {r}: a one-rank write-through failure must raise everywhere")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/hicache/test_hicache_evict_backstop.py b/test/registered/hicache/test_hicache_evict_backstop.py
+new file mode 100644
+index 00000000..837c3efc
+--- /dev/null
++++ b/test/registered/hicache/test_hicache_evict_backstop.py
+@@ -0,0 +1,60 @@
++"""Selective-eviction backstop: default-on exactly for write_through_selective.
++
++``evict_backstop_for_policy`` (sglang/srt/mem_cache/unified_radix_cache.py) is what
++``UnifiedRadixCache.init_hicache`` assigns to ``self.evict_backstop``. It must arm
++for write_through_selective (whose first-hit nodes are left unbacked) and for no
++other policy, so write_back semantics and plain write_through deletion stay
++untouched, and a cache built without HiCache never arms it. There is no
++environment switch: setting the retired variable changes nothing.
++
++One GPU (no kernels; the sglang.srt imports need a device): python3 -m pytest -q test/registered/hicache/test_hicache_evict_backstop.py
++"""
++
++import sys
++import pytest
++import torch
++
++if not torch.cuda.is_available():
++    # sglang.srt imports query the device (utils/common.py is_gfx1250_supported)
++    pytest.skip("needs a GPU to import sglang.srt", allow_module_level=True)
++
++from sglang.srt.mem_cache.unified_radix_cache import evict_backstop_for_policy  # noqa: E402
++from sglang.test.unified_allocator_fixtures import (  # noqa: E402
++    build_swa_cache,
++    setup_allocator_context,
++)
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++
++@pytest.mark.parametrize(
++    ("policy", "expected"),
++    [
++        ("write_through_selective", True),
++        ("write_through", False),
++        ("write_back", False),
++        (None, False),  # no cache controller (HiCache off)
++    ],
++)
++def test_backstop_arms_only_for_selective(policy, expected):
++    assert evict_backstop_for_policy(policy) is expected
++
++
++def test_retired_env_var_has_no_effect(monkeypatch):
++    monkeypatch.setenv("SGLANG_HICACHE_SELECTIVE_EVICT_BACKSTOP", "0")
++    from sglang.srt.environ import envs
++
++    assert not hasattr(envs, "SGLANG_HICACHE_SELECTIVE_EVICT_BACKSTOP")
++    assert evict_backstop_for_policy("write_through_selective") is True
++
++
++def test_plain_cache_never_arms_backstop():
++    setup_allocator_context()
++    _, cache = build_swa_cache(occupancy=8)
++    assert cache.cache_controller is None
++    assert cache.evict_backstop is False
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/hicache/test_hicache_tp_agree.py b/test/registered/hicache/test_hicache_tp_agree.py
+new file mode 100644
+index 00000000..c131c6e4
+--- /dev/null
++++ b/test/registered/hicache/test_hicache_tp_agree.py
+@@ -0,0 +1,95 @@
++"""Multi-rank consensus test for the hicache rank-desync guard (lead 14:25).
++
++Forces DIVERGENT rank-local state across two real gloo processes: one rank's
++host alloc "succeeds", the other's "fails". The guard must either return the
++same agreed value on every rank or raise on every rank - it must never let
++the ranks take different tree actions.
++
++One GPU visible (gloo collectives, no kernels; the sglang.srt imports need a device): python3 -m pytest -q test/registered/hicache/test_hicache_tp_agree.py
++"""
++
++import multiprocessing as mp
++import os
++import socket
++import sys
++
++import pytest
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++if not torch.cuda.is_available():
++    # the workers import sglang.srt, whose imports query the device
++    # (utils/common.py is_gfx1250_supported)
++    pytest.skip("needs a GPU to import sglang.srt", allow_module_level=True)
++
++
++def _worker(rank, world, port, oks, q):
++    import torch
++    import torch.distributed as dist
++
++    dist.init_process_group(
++        "gloo",
++        init_method=f"tcp://127.0.0.1:{port}",
++        rank=rank,
++        world_size=world,
++    )
++    from sglang.srt.mem_cache.unified_radix_cache import agree_cache_decision
++
++    def reduce_min(t):
++        dist.all_reduce(t, op=dist.ReduceOp.MIN)
++
++    try:
++        res = agree_cache_decision(reduce_min, oks[rank])
++        q.put((rank, "value", res))
++    except RuntimeError:
++        q.put((rank, "raise", None))
++    finally:
++        dist.destroy_process_group()
++
++
++def _free_port():
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++def _run(oks):
++    port = _free_port()
++    ctx = mp.get_context("spawn")
++    q = ctx.Queue()
++    procs = [
++        ctx.Process(target=_worker, args=(r, len(oks), port, oks, q))
++        for r in range(len(oks))
++    ]
++    for p in procs:
++        p.start()
++    out = {}
++    for _ in procs:
++        rank, kind, val = q.get(timeout=120)
++        out[rank] = (kind, val)
++    for p in procs:
++        p.join(timeout=30)
++    return out
++
++
++@pytest.mark.parametrize(
++    ("oks", "expected"),
++    [
++        ((True, True), ("value", True)),  # agreed success -> demote everywhere
++        ((False, False), ("value", False)),  # agreed failure -> drop everywhere
++        ((True, False), ("raise", None)),  # DIVERGENT local state -> raise on ALL ranks
++        ((False, True), ("raise", None)),
++    ],
++)
++def test_agree_cache_decision(oks, expected):
++    out = _run(oks)
++    assert len(out) == len(oks)
++    for rank, got in out.items():
++        assert got == expected, f"rank {rank}: {got} != {expected} for oks={oks}"
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([os.path.abspath(__file__), "-v"]))
+diff --git a/test/registered/hicache/test_hicache_tp_agree_urc.py b/test/registered/hicache/test_hicache_tp_agree_urc.py
+new file mode 100644
+index 00000000..adae3b1e
+--- /dev/null
++++ b/test/registered/hicache/test_hicache_tp_agree_urc.py
+@@ -0,0 +1,212 @@
++"""UnifiedRadixCache._hicache_tp_agree itself (no stub) on 8 CPU gloo ranks: the method body's gate and its reduction
++dispatch, which the other agree tests bypass (test_hicache_backup_agree replaces the method with a direct
++agree_cache_decision; test_hicache_tp_agree drives agree_cache_decision alone).
++
++Every rank builds a UnifiedRadixCache with object.__new__ and only the attributes the method body reads (groups, world
++sizes, pp rank / size, host_memory_mode), then calls the REAL _hicache_tp_agree -> _all_reduce / _all_reduce_attn_groups
++/ _pp_sync -> torch.distributed. torch.distributed.{all_reduce, recv, isend} and the three URC helpers are wrapped with
++recorders that call straight through (nothing is replaced), so each case asserts which path ran and on which group:
++  A   tp 8, pp 1 (host_memory_mode "cache"): -> _all_reduce -> _all_reduce_attn_groups (+ _pp_sync, a no-op at pp 1);
++      with no attention groups the MIN runs once on the tp group (members 0..7); A2: with an 8-rank attention-tp group
++      it runs there instead (no tp fallback)
++  B   buffer_only, pp 2 (4 ranks per stage, attention cp {0,2},{1,3},{4,6},{5,7} and tp {0,1},{2,3},{4,5},{6,7}):
++      -> _all_reduce_attn_groups only (no _all_reduce, no pp send / recv); the MIN runs on this rank's cp group, then
++      its tp group, members asserted; B2: one rank of stage 0 disagrees -> every stage-0 rank raises, stage 1 (its own
++      agreement scope in this mode) returns True
++  C   tp_world_size = pp_size = 1: returns the rank's own value, no collective at all (rank values differ on purpose)
++  D   forced skew on the tp-8 path: rank 3 decides False, the others True, rank 5 enters 0.5 s late -> every rank
++      raises; then a SUM all-reduce (28 on every rank) and a uniform agree (True everywhere) stay paired
++After every case a blocking MIN of [case, rank] must come back [case, 0] on every rank (the collectives stayed aligned).
++"""
++
++import datetime
++import json
++import os
++import tempfile
++import time
++import unittest
++
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++WORLD = 8
++STAGE = [[0, 1, 2, 3], [4, 5, 6, 7]]
++CP = [[0, 2], [1, 3], [4, 6], [5, 7]]
++ATP = [[0, 1], [2, 3], [4, 5], [6, 7]]
++PP = [[0, 4], [1, 5], [2, 6], [3, 7]]
++
++
++def setUpModule():  # unified_radix_cache initializes the device at import (the collectives here are CPU gloo)
++    if not torch.cuda.is_available():
++        raise unittest.SkipTest("unified_radix_cache needs a visible GPU to import")
++
++
++def _rank_main(rank, init_file, out_dir):
++    from sglang.srt.mem_cache import unified_radix_cache as urc
++
++    URC = urc.UnifiedRadixCache
++    dist.init_process_group(
++        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD, timeout=datetime.timedelta(seconds=30)
++    )
++    # every group is created on every rank, in one fixed order (gloo new_group is collective)
++    g8 = dist.new_group(list(range(WORLD)))
++    g8_attn = dist.new_group(list(range(WORLD)))
++    stage = [dist.new_group(r) for r in STAGE]
++    cp = [dist.new_group(r) for r in CP]
++    atp = [dist.new_group(r) for r in ATP]
++    pp = [dist.new_group(r) for r in PP]
++    mine = lambda groups, spec: next(g for g, r in zip(groups, spec) if rank in r)  # noqa: E731
++    label = {id(g8): "tp8", id(g8_attn): "attn_tp8"}
++    for name, groups in (("stage", stage), ("cp", cp), ("atp", atp), ("pp", pp)):
++        label.update({id(g): f"{name}{i}" for i, g in enumerate(groups)})
++
++    calls = []
++    real_ar, real_recv, real_isend = dist.all_reduce, dist.recv, dist.isend
++
++    def members(group):
++        return ["WORLD"] if group is None else [label.get(id(group), "?"), dist.get_process_group_ranks(group)]
++
++    def rec_ar(tensor, op=dist.ReduceOp.SUM, group=None, async_op=False):
++        calls.append(["all_reduce", members(group), str(op)])
++        return real_ar(tensor, op=op, group=group, async_op=async_op)
++
++    def rec_recv(*a, **k):
++        calls.append(["recv"])
++        return real_recv(*a, **k)
++
++    def rec_isend(*a, **k):
++        calls.append(["isend"])
++        return real_isend(*a, **k)
++
++    dist.all_reduce, dist.recv, dist.isend = rec_ar, rec_recv, rec_isend  # torch.distributed.* = this module
++    for name in ("_all_reduce", "_all_reduce_attn_groups", "_pp_sync"):
++        real = getattr(URC, name)
++
++        def rec(self, *a, _real=real, _name=name, **k):
++            calls.append([_name])
++            return _real(self, *a, **k)
++
++        setattr(URC, name, rec)
++
++    def cache(tp_group, attn_cp, attn_tp, pp_rank, pp_size, pp_group, mode):
++        c = object.__new__(URC)
++        c.tp_group, c.attn_cp_group, c.attn_tp_group, c.pp_group = tp_group, attn_cp, attn_tp, pp_group
++        c.tp_world_size = 1 if tp_group is None else dist.get_world_size(group=tp_group)
++        c.pp_rank, c.pp_size, c.host_memory_mode, c.work_list = pp_rank, pp_size, mode, []
++        return c
++
++    def agree(c, ok):
++        try:
++            return {"ret": URC._hicache_tp_agree(c, ok)}
++        except RuntimeError as e:
++            return {"raised": "diverged" in str(e)}
++
++    def probe(case_id):
++        flag = torch.tensor([case_id, rank], dtype=torch.int32)
++        real_ar(flag, op=dist.ReduceOp.MIN)
++        return [int(flag[0]), int(flag[1])]
++
++    out, error = {}, None
++    try:
++        tp8 = cache(g8, None, None, 0, 1, None, "cache")
++        calls.clear()
++        out["A_true"] = agree(tp8, True)
++        out["A_false"] = agree(tp8, False)
++        out["A_calls"] = list(calls)
++        out["A_probe"] = probe(1)
++
++        tp8a = cache(g8, None, g8_attn, 0, 1, None, "cache")
++        calls.clear()
++        out["A2_true"] = agree(tp8a, True)
++        out["A2_calls"] = list(calls)
++        out["A2_probe"] = probe(2)
++
++        bo = cache(mine(stage, STAGE), mine(cp, CP), mine(atp, ATP), rank // 4, 2, mine(pp, PP), "buffer_only")
++        calls.clear()
++        out["B_true"] = agree(bo, True)
++        out["B_calls"] = list(calls)
++        out["B_probe"] = probe(3)
++        out["B2"] = agree(bo, rank != 2)
++        out["B2_probe"] = probe(4)
++
++        one = cache(None, None, None, 0, 1, None, "cache")
++        calls.clear()
++        out["C"] = agree(one, rank % 2 == 0)
++        out["C_calls"] = list(calls)
++        out["C_probe"] = probe(5)
++
++        if rank == 5:
++            time.sleep(0.5)
++        out["D"] = agree(tp8, rank != 3)
++        s = torch.tensor([rank], dtype=torch.int64)
++        real_ar(s, op=dist.ReduceOp.SUM)
++        out["D_sum"] = int(s[0])
++        out["D_after"] = agree(tp8, True)
++        out["D_probe"] = probe(6)
++    except Exception as e:  # noqa: BLE001 (gloo mismatch / timeout: report it to the parent)
++        error = f"{type(e).__name__}: {str(e)[:300]}"
++    with open(os.path.join(out_dir, f"r{rank}.json"), "w") as f:
++        json.dump({"out": out, "error": error}, f)
++    if error is None:
++        dist.destroy_process_group()
++
++
++class TestHiCacheTpAgreeURC(unittest.TestCase):
++    def test_real_hicache_tp_agree_paths_and_skew(self):
++        with tempfile.TemporaryDirectory() as d:
++            ctx = mp.start_processes(
++                _rank_main, args=(os.path.join(d, "init"), d), nprocs=WORLD, join=False, start_method="spawn"
++            )
++            ctx.join(timeout=180)
++            for p in ctx.processes:
++                if p.is_alive():
++                    p.kill()
++            res = []
++            for r in range(WORLD):
++                path = os.path.join(d, f"r{r}.json")
++                self.assertTrue(os.path.exists(path), f"rank {r} wrote no result (hung or aborted)")
++                with open(path) as f:
++                    res.append(json.load(f))
++        MIN = str(dist.ReduceOp.MIN)
++        for r, rr in enumerate(res):
++            self.assertIsNone(rr["error"], f"rank {r}: {rr['error']}")
++            o = rr["out"]
++            # A: tp 8 -> _all_reduce -> _all_reduce_attn_groups -> one MIN on the tp group, per call
++            self.assertEqual(o["A_true"], {"ret": True})
++            self.assertEqual(o["A_false"], {"ret": False})
++            one_call = [["_all_reduce"], ["_all_reduce_attn_groups"], ["all_reduce", ["tp8", list(range(WORLD))], MIN],
++                        ["_pp_sync"]]  # called, returns at pp_size 1 (no send / recv recorded)
++            self.assertEqual(o["A_calls"], one_call + one_call, f"rank {r}")
++            self.assertEqual(o["A_probe"], [1, 0])
++            self.assertEqual(o["A2_true"], {"ret": True})
++            attn_call = [["_all_reduce"], ["_all_reduce_attn_groups"], ["all_reduce", ["attn_tp8", list(range(WORLD))], MIN],
++                         ["_pp_sync"]]
++            self.assertEqual(o["A2_calls"], attn_call, f"rank {r}")  # on the attention-tp group, no tp fallback
++            self.assertEqual(o["A2_probe"], [2, 0])
++            # B: buffer_only + pp 2 -> attention groups only: cp then tp, this rank's members; no pp traffic
++            cp = [f"cp{r // 4 * 2 + r % 2}", next(g for g in CP if r in g)]
++            atp = [f"atp{r // 2}", next(g for g in ATP if r in g)]
++            self.assertEqual(o["B_true"], {"ret": True})
++            self.assertEqual(o["B_calls"], [["_all_reduce_attn_groups"], ["all_reduce", cp, MIN], ["all_reduce", atp, MIN]],
++                             f"rank {r}")  # fmt: skip
++            self.assertEqual(o["B_probe"], [3, 0])
++            self.assertEqual(o["B2"], {"raised": True} if r < 4 else {"ret": True}, f"rank {r}")
++            self.assertEqual(o["B2_probe"], [4, 0])
++            # C: single rank -> own value, no collective
++            self.assertEqual(o["C"], {"ret": r % 2 == 0})
++            self.assertEqual(o["C_calls"], [])
++            self.assertEqual(o["C_probe"], [5, 0])
++            # D: one rank disagrees (another enters late) -> all raise; the next collectives stay paired
++            self.assertEqual(o["D"], {"raised": True}, f"rank {r}")
++            self.assertEqual(o["D_sum"], sum(range(WORLD)))
++            self.assertEqual(o["D_after"], {"ret": True})
++            self.assertEqual(o["D_probe"], [6, 0])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/hicache/test_kvio_coalesce_writeback.py b/test/registered/hicache/test_kvio_coalesce_writeback.py
+new file mode 100644
+index 00000000..860de536
+--- /dev/null
++++ b/test/registered/hicache/test_kvio_coalesce_writeback.py
+@@ -0,0 +1,98 @@
++"""Byte-exactness of the run-coalesced staged write-back fallback.
++
++``copy_page_first_pages_fallback`` (kernels/jit/csrc/kvcacheio/staged_write_back.cuh)
++merges destination-contiguous page runs into single ``cudaMemcpyAsync`` calls. The
++host pool must end up byte-identical to a torch reference gather (and untouched
++outside the destination pages) for one long run, fully scattered pages, runs
++broken by gaps, and reversed runs (no forward run at all). The staging buffer is
++smaller than the transfer, so the wrapper also chunks it.
++
++One GPU: python3 -m pytest -q test/registered/hicache/test_kvio_coalesce_writeback.py
++"""
++
++import sys
++import pytest
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++PAGE_SIZE = 16
++NUM_LAYERS = 4
++ELEMENT_DIM = 256  # uint8 -> element_size 256 B, 16-byte aligned
++SRC_PAGES = 80
++STAGING_PAGES = 32  # < SRC_PAGES so the python wrapper chunks the transfer
++DST_ROW_PAGES = 320  # >= the worst gapped_runs span (80 one-page runs + 3-page holes)
++
++
++def _dst_pages(pattern, gen):
++    if pattern == "runs":
++        return torch.arange(8, 8 + SRC_PAGES)  # one long contiguous run
++    if pattern == "scattered":
++        return torch.randperm(DST_ROW_PAGES, generator=gen)[:SRC_PAGES]
++    if pattern == "gapped_runs":
++        # runs of 1..7 pages separated by 1..3-page holes
++        pages, nxt = [], 0
++        while len(pages) < SRC_PAGES:
++            n = int(torch.randint(1, 8, (1,), generator=gen))
++            pages += range(nxt, nxt + n)
++            nxt += n + int(torch.randint(1, 4, (1,), generator=gen))
++        return torch.tensor(pages[:SRC_PAGES])
++    if pattern == "reversed_runs":
++        return torch.arange(8 + SRC_PAGES - 1, 7, -1)  # no forward runs
++    raise ValueError(pattern)
++
++
++@pytest.mark.parametrize("pattern", ["runs", "scattered", "gapped_runs", "reversed_runs"])
++def test_coalesced_write_back_matches_reference(pattern):
++    from sglang.kernels.ops.kvcache.hicache import (
++        transfer_hicache_all_layer_staged_lf_pf,
++    )
++
++    gen = torch.Generator().manual_seed(1234)
++    dev = "cuda"
++    shape = (SRC_PAGES * PAGE_SIZE, ELEMENT_DIM)
++    layers_k = [torch.randint(0, 256, shape, dtype=torch.uint8, generator=gen).to(dev) for _ in range(NUM_LAYERS)]
++    layers_v = [torch.randint(0, 256, shape, dtype=torch.uint8, generator=gen).to(dev) for _ in range(NUM_LAYERS)]
++    k_ptr = torch.tensor([t.data_ptr() for t in layers_k], dtype=torch.uint64, device=dev)
++    v_ptr = torch.tensor([t.data_ptr() for t in layers_v], dtype=torch.uint64, device=dev)
++
++    src_pages = torch.randperm(SRC_PAGES, generator=gen)
++    dst_pages = _dst_pages(pattern, gen)
++    assert int(dst_pages.max()) < DST_ROW_PAGES
++    lane = torch.arange(PAGE_SIZE)[None, :]
++    src_indices = (src_pages[:, None] * PAGE_SIZE + lane).flatten().to(dev)
++    dst_indices = (dst_pages[:, None] * PAGE_SIZE + lane).flatten().to(torch.int64)  # CPU, slot-granular
++
++    staging_k = torch.zeros(STAGING_PAGES * PAGE_SIZE, NUM_LAYERS, ELEMENT_DIM, dtype=torch.uint8, device=dev)
++    staging_v = torch.zeros_like(staging_k)
++    # sentinel bytes outside the destination pages must survive
++    dst_k = torch.full((DST_ROW_PAGES * PAGE_SIZE, NUM_LAYERS, ELEMENT_DIM), 0xA5, dtype=torch.uint8).pin_memory()
++    dst_v = torch.full_like(dst_k, 0x5A).pin_memory()
++    ref_k, ref_v = dst_k.clone(), dst_v.clone()
++
++    transfer_hicache_all_layer_staged_lf_pf(
++        k_ptr,
++        v_ptr,
++        src_indices,
++        dst_indices,
++        staging_k,
++        staging_v,
++        dst_k,
++        dst_v,
++        page_size=PAGE_SIZE,
++    )
++    torch.cuda.synchronize()
++
++    for layer in range(NUM_LAYERS):
++        ref_k[dst_indices, layer] = layers_k[layer][src_indices].cpu()
++        ref_v[dst_indices, layer] = layers_v[layer][src_indices].cpu()
++    assert torch.equal(dst_k, ref_k), f"{pattern}: K mismatch vs reference"
++    assert torch.equal(dst_v, ref_v), f"{pattern}: V mismatch vs reference"
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/hicache/test_unified_cache_no_hicache_evict.py b/test/registered/hicache/test_unified_cache_no_hicache_evict.py
+new file mode 100644
+index 00000000..dfe0ef5a
+--- /dev/null
++++ b/test/registered/hicache/test_unified_cache_no_hicache_evict.py
+@@ -0,0 +1,56 @@
++"""Device-pool eviction on a UnifiedRadixCache built WITHOUT HiCache.
++
++Regression for a c1 crash with HiCache off: the device-eviction path read ``self.evict_backstop``, which only
++``init_hicache`` assigned, so the first eviction on a no-HiCache cache raised
++AttributeError on every rank. Every attribute a shared path reads must exist
++for every cache config; this builds the plain cache, fills the device pool
++and evicts.
++
++One GPU (no kernels; the sglang.srt imports need a device): python3 -m pytest -q test/registered/hicache/test_unified_cache_no_hicache_evict.py
++"""
++
++import os
++import sys
++
++import pytest
++import torch
++
++if not torch.cuda.is_available():
++    # sglang.srt imports query the device (utils/common.py is_gfx1250_supported)
++    pytest.skip("needs a GPU to import sglang.srt", allow_module_level=True)
++
++from sglang.srt.mem_cache.base_prefix_cache import EvictParams  # noqa: E402
++from sglang.test.unified_allocator_fixtures import (  # noqa: E402
++    build_swa_cache,
++    setup_allocator_context,
++)
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++
++@pytest.fixture(autouse=True)
++def _context():
++    setup_allocator_context()
++
++
++def test_shared_path_defaults_exist_without_hicache():
++    _, cache = build_swa_cache(occupancy=8)
++    assert cache.cache_controller is None
++    # Read on the device-eviction / load-back paths under every config.
++    assert cache.evict_backstop is False
++    assert cache.load_back_threshold == 10
++    assert cache.is_write_back is False
++
++
++def test_evict_full_device_pool_without_hicache():
++    allocator, cache = build_swa_cache(occupancy=96)
++    before = cache.evictable_size() if hasattr(cache, "evictable_size") else None
++    result = cache.evict(EvictParams(num_tokens=32))
++    assert result.num_tokens_evicted >= 32
++    if before is not None:
++        assert cache.evictable_size() <= before - 32
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([os.path.abspath(__file__), "-v"]))
+diff --git a/test/registered/mem_cache/test_environ_thp_populate.py b/test/registered/mem_cache/test_environ_thp_populate.py
+new file mode 100644
+index 00000000..761618f7
+--- /dev/null
++++ b/test/registered/mem_cache/test_environ_thp_populate.py
+@@ -0,0 +1,45 @@
++"""CPU: SGLANG_THP_POPULATE is a registered env var (srt/environ.py), read through ``envs`` by the host-pool mmap
++allocator; unset / empty / set resolve exactly as the former raw ``os.environ.get`` read did."""
++
++import ast
++import os
++import sys
++
++import pytest
++
++import sglang.srt.mem_cache.storage.mmap.mmap_allocator as mmap_allocator
++from sglang.srt.environ import EnvStr, Envs, envs
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=10, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++
++def _old(raw):  # the former read, verbatim
++    env = {} if raw is None else {"SGLANG_THP_POPULATE": raw}
++    return (env.get("SGLANG_THP_POPULATE", "parallel") or "parallel").strip().lower()
++
++
++def test_registered():
++    assert isinstance(Envs.__dict__["SGLANG_THP_POPULATE"], EnvStr)
++    assert Envs.__dict__["SGLANG_THP_POPULATE"].default == "parallel"
++
++
++def test_same_resolution_as_the_raw_read(monkeypatch):
++    for raw in (None, "", "serial", "parallel:4", " LAZY ", "bogus"):
++        if raw is None:
++            monkeypatch.delenv("SGLANG_THP_POPULATE", raising=False)
++        else:
++            monkeypatch.setenv("SGLANG_THP_POPULATE", raw)
++        assert (envs.SGLANG_THP_POPULATE.get() or "parallel").strip().lower() == _old(raw), raw
++
++
++def test_no_raw_environ_read_left():
++    src = open(mmap_allocator.__file__).read()
++    for node in ast.walk(ast.parse(src)):
++        if isinstance(node, ast.Constant) and node.value == "SGLANG_THP_POPULATE":
++            raise AssertionError("raw SGLANG_THP_POPULATE string read left in mmap_allocator.py")
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/mem_cache/test_lagged_count_sync.py b/test/registered/mem_cache/test_lagged_count_sync.py
+new file mode 100644
+index 00000000..fcfbe790
+--- /dev/null
++++ b/test/registered/mem_cache/test_lagged_count_sync.py
+@@ -0,0 +1,295 @@
++"""LaggedCountSync (sglang/srt/mem_cache/lagged_count_sync.py): the one-step-lagged ready-ack agreement of the HiCache
++radix cache, on CPU gloo ranks with injected scheduler skew.
++
++Each rank holds a FIFO of acks that become ready at rank-local random times (as CUDA events do), runs scheduler
++steps with random host delays, counts its ready head, exchanges, and pops the agreed (previous step's) count.
++Checked on every rank: the same agreed count is applied at every step on every rank, no ack is popped before it is
++ready locally, the pops are the queue in order with no ack twice, rank-consistent invalidations (an out-of-band
++consumer that drains every ready ack) drop the in-flight count on every rank, and the piggybacked digest pair still
++detects a rank whose digest differs.
++"""
++
++import os
++import random
++import tempfile
++import time
++import unittest
++
++import torch.distributed as dist
++import torch.multiprocessing as mp
++
++from sglang.srt.mem_cache.lagged_count_sync import LaggedCountSync
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=120, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++WORLD = 4
++STEPS = 400
++ACKS = 600
++
++
++def _rank_main(rank, init_file, out_dir, seed, bad_digest_rank):
++    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
++    rng = random.Random(seed * 100 + rank)
++    t0 = time.monotonic()
++    # ack i is issued at a global step-ish time and finishes after a rank-local random delay
++    ready_at = [t0 + 0.0004 * i + rng.uniform(0.0, 0.01) for i in range(ACKS)]
++    queue = list(range(ACKS))
++    sync = LaggedCountSync(None)  # default (WORLD) group
++    applied, popped, errors = [], [], []
++    invalidate_steps = {50, 51, 170, 300}  # rank-consistent out-of-band consumers
++    digest_mismatch_seen = False
++    for step in range(STEPS):
++        time.sleep(rng.uniform(0.0, 0.0015))  # scheduler skew
++        prev = sync.take()
++        count = 0
++        if prev is not None:
++            values, stamp = prev
++            if not (values[1] == stamp and values[2] == -stamp):
++                digest_mismatch_seen = True
++            count = values[0]
++        now = time.monotonic()
++        ready = 0
++        for a in queue:
++            if ready_at[a] > now:
++                break
++            ready += 1
++        if ready < count:
++            errors.append(f"step {step}: agreed {count} > locally ready {ready}")
++        digest = 7 if not (rank == bad_digest_rank and step == 333) else 8
++        sync.issue([ready - count, digest, -digest], stamp=digest)
++        applied.append(count)
++        for _ in range(count):
++            a = queue.pop(0)
++            if ready_at[a] > time.monotonic():
++                errors.append(f"step {step}: ack {a} popped before ready")
++            popped.append(a)
++        if step in invalidate_steps:
++            # out-of-band consumer: waits for and pops everything outstanding up to a global cut, then invalidates
++            cut = min(len(queue), 5)
++            for _ in range(cut):
++                a = queue.pop(0)
++                while ready_at[a] > time.monotonic():
++                    time.sleep(0.0002)
++                popped.append(a)
++            sync.invalidate()
++    sync.drain()
++    gathered = [None] * WORLD
++    dist.all_gather_object(gathered, (applied, popped, errors, digest_mismatch_seen))
++    if rank == 0:
++        import pickle
++
++        with open(os.path.join(out_dir, "result.pkl"), "wb") as f:
++            pickle.dump(gathered, f)
++    dist.destroy_process_group()
++
++
++def _quiet_main(rank, init_file, out_dir, seed):
++    """Bursty acks with idle stretches, the quiet skip on (busy = minus the rank's unapplied acks, plus a rank-local
++    phantom busy on rank 1 at random steps): same skip decisions and counts on every rank, every ack applied, and the
++    idle stretches issue fewer reductions."""
++    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
++    rng = random.Random(seed * 100 + rank)
++    burst_rng = random.Random(seed)  # issuance is rank-consistent: every rank enqueues the same acks at the same step
++    queue, next_id, ready_at = [], 0, {}
++    sync = LaggedCountSync(None, busy_index=3, quiet_steps=8)
++    issued, applied = [], []
++    for step in range(600):
++        if burst_rng.random() < 0.03:  # a burst of 1-6 acks
++            for _ in range(burst_rng.randint(1, 6)):
++                queue.append(next_id)
++                ready_at[next_id] = time.monotonic() + rng.uniform(0.0, 0.004)
++                next_id += 1
++        time.sleep(rng.uniform(0.0, 0.0008))
++        prev, issue = sync.next_step()
++        count = prev[0][0] if prev is not None else 0
++        for _ in range(count):
++            a = queue.pop(0)
++            assert ready_at[a] <= time.monotonic(), "popped before ready"
++        applied.append(count)
++        issued.append(issue)
++        if issue:
++            now = time.monotonic()
++            ready = 0
++            for a in queue:
++                if ready_at[a] > now:
++                    break
++                ready += 1
++            phantom = 1 if (rank == 1 and rng.random() < 0.05) else 0
++            # the agreed acks were popped above, so the remaining queue's ready head is what is left to count
++            sync.issue([ready, 0, 0, -(len(queue) + phantom)], stamp=0)
++    # drain: quiet stretches end, everything gets applied
++    for _ in range(40):
++        time.sleep(0.005)
++        prev, issue = sync.next_step()
++        count = prev[0][0] if prev is not None else 0
++        for _ in range(count):
++            queue.pop(0)
++        applied.append(count)
++        issued.append(issue)
++        if issue:
++            sync.issue([len(queue), 0, 0, -len(queue)], stamp=0)
++    sync.drain()
++    gathered = [None] * WORLD
++    dist.all_gather_object(gathered, (applied, issued, len(queue), next_id))
++    if rank == 0:
++        import pickle
++
++        with open(os.path.join(out_dir, "quiet.pkl"), "wb") as f:
++            pickle.dump(gathered, f)
++    dist.destroy_process_group()
++
++
++def _tail_main(rank, init_file, out_dir):
++    """A last batch of acks becomes ready, then the loop idles (steps keep running, nothing new arrives): every ack
++    is applied within two steps of becoming ready on all ranks, and the queue drains to empty."""
++    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
++    queue = list(range(8))
++    sync = LaggedCountSync(None)
++    steps_to_empty = None
++    for step in range(10):
++        prev = sync.take()
++        count = prev[0][0] if prev is not None else 0
++        for _ in range(count):
++            queue.pop(0)
++        sync.issue([len(queue), 0, 0], stamp=0)  # every remaining ack is ready
++        if not queue and steps_to_empty is None:
++            steps_to_empty = step
++    sync.drain()
++    gathered = [None] * WORLD
++    dist.all_gather_object(gathered, steps_to_empty)
++    if rank == 0:
++        import pickle
++
++        with open(os.path.join(out_dir, "tail.pkl"), "wb") as f:
++            pickle.dump(gathered, f)
++    dist.destroy_process_group()
++
++
++def _local_invalidate_main(rank, init_file, out_dir, seed, world, fixed_rank):
++    """Rank-LOCAL invalidate() with the quiet skip on (the c32 v9y2z2 crash, 2026-10-29: the HiCache write-back drain
++    ran on a subset of ranks, so only they invalidated; w11's 8-rank CPU repro, workers/w11/scratch/gloo8v4). Every
++    step issues (or not) the lagged int64 reduction, then a blocking int32 MIN all-reduce on the same group, as the
++    eviction agreement does. Busy is rank-consistent (a shared schedule, idle stretches included); invalidations are
++    rank-local: on rank fixed_rank at step 4 (right after the idle agreement issued at step 3), plus random ranks at
++    random steps. Every
++    rank must issue the same reductions (a count difference shifts the next collective: gloo "8 vs 4" bytes)."""
++    import datetime
++    import json
++
++    import torch
++
++    dist.init_process_group(
++        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=world, timeout=datetime.timedelta(seconds=30)
++    )
++    shared = random.Random(seed)
++    local = random.Random(seed * 1000 + rank)
++    sync = LaggedCountSync(None, busy_index=1, quiet_steps=3)
++    pattern, error = [], None
++    try:
++        for step in range(80):
++            # rank-consistent busy: busy, then an idle agreement at step 3, then mostly idle with random bursts
++            busy = 1 if step < 3 else (0 if step < 10 else int(shared.random() < 0.25))
++            # step 4: right after the idle agreement issued at step 3 (the crash shape); then random rank-local ones
++            if (rank == fixed_rank and step == 4) or (step > 10 and local.random() < 0.08):
++                sync.invalidate()
++            _, issue = sync.next_step()
++            pattern.append(1 if issue else 0)
++            if issue:
++                sync.issue([0, -busy], stamp=step)
++            flag = torch.tensor([1, rank], dtype=torch.int32)
++            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
++            if int(flag[1]) != 0:
++                raise RuntimeError(f"step {step}: blocking agreement paired with the wrong collective")
++        sync.drain()
++    except Exception as e:  # noqa: BLE001 (record the gloo error for the parent)
++        error = f"{type(e).__name__}: {str(e)[:200]}"
++    with open(os.path.join(out_dir, f"local_{rank}.json"), "w") as f:
++        json.dump({"pattern": pattern, "error": error}, f)
++    if error is None:
++        dist.destroy_process_group()
++
++
++class TestLaggedCountSync(unittest.TestCase):
++    def test_quiet_skip_consistent_and_complete(self):
++        with tempfile.TemporaryDirectory() as d:
++            mp.spawn(_quiet_main, args=(os.path.join(d, "init"), d, 5), nprocs=WORLD, join=True)
++            import pickle
++
++            with open(os.path.join(d, "quiet.pkl"), "rb") as f:
++                res = pickle.load(f)
++        applied0, issued0 = res[0][0], res[0][1]
++        for applied, issued, left, total in res:
++            self.assertEqual(applied, applied0)
++            self.assertEqual(issued, issued0)
++            self.assertEqual(left, 0, "every ack applied by the end")
++            self.assertEqual(sum(applied), total)
++        self.assertLess(sum(issued0), 0.7 * len(issued0), "idle stretches skip reductions")
++
++    def test_tail_drains_within_two_steps(self):
++        with tempfile.TemporaryDirectory() as d:
++            mp.spawn(_tail_main, args=(os.path.join(d, "init"), d), nprocs=WORLD, join=True)
++            import pickle
++
++            with open(os.path.join(d, "tail.pkl"), "rb") as f:
++                res = pickle.load(f)
++        self.assertEqual(res, [1] * WORLD)
++
++    def _run(self, seed, bad_digest_rank=-1):
++        with tempfile.TemporaryDirectory() as d:
++            init_file = os.path.join(d, "init")
++            mp.spawn(_rank_main, args=(init_file, d, seed, bad_digest_rank), nprocs=WORLD, join=True)
++            import pickle
++
++            with open(os.path.join(d, "result.pkl"), "rb") as f:
++                return pickle.load(f)
++
++    def test_rank_consistent_in_order_never_early(self):
++        for seed in (1, 2):
++            res = self._run(seed)
++            applied0, popped0 = res[0][0], res[0][1]
++            for r, (applied, popped, errors, mismatch) in enumerate(res):
++                self.assertEqual(applied, applied0, f"rank {r} applied different counts")
++                self.assertEqual(popped, popped0, f"rank {r} popped a different sequence")
++                self.assertEqual(errors, [], f"rank {r}: {errors[:3]}")
++                self.assertFalse(mismatch)
++            self.assertEqual(popped0, list(range(len(popped0))), "pops are the queue in order, each ack once")
++            self.assertGreater(sum(applied0), ACKS // 2, "the lagged path makes progress")
++            # an invalidated step applies nothing on the following exchange
++            self.assertEqual(applied0[51], 0)
++            self.assertEqual(applied0[52], 0)
++
++    def test_digest_divergence_detected(self):
++        res = self._run(3, bad_digest_rank=2)
++        # every rank sees the mismatch of the reduction that carried rank 2's different digest
++        self.assertTrue(all(r[3] for r in res))
++
++    def test_rank_local_invalidate_keeps_collective_count(self):
++        """A rank-local invalidate() must not change how many reductions that rank issues (8 CPU ranks)."""
++        import json
++
++        world = 8
++        for seed in (11, 12):
++            with tempfile.TemporaryDirectory() as d:
++                ctx = mp.start_processes(
++                    _local_invalidate_main, args=(os.path.join(d, "init"), d, seed, world, 4), nprocs=world,
++                    join=False, start_method="spawn",
++                )  # fmt: skip
++                ctx.join(timeout=120)
++                for p in ctx.processes:
++                    if p.is_alive():
++                        p.kill()
++                res = []
++                for r in range(world):
++                    path = os.path.join(d, f"local_{r}.json")
++                    self.assertTrue(os.path.exists(path), f"seed {seed}: rank {r} wrote no result (hung)")
++                    with open(path) as f:
++                        res.append(json.load(f))
++            for r, out in enumerate(res):
++                self.assertIsNone(out["error"], f"seed {seed} rank {r}: {out['error']}")
++                self.assertEqual(out["pattern"], res[0]["pattern"], f"seed {seed}: rank {r} issued a different sequence")
++            self.assertIn(0, res[0]["pattern"], "the quiet skip was exercised")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/mem_cache/test_thp_alloc_mmap.py b/test/registered/mem_cache/test_thp_alloc_mmap.py
+new file mode 100644
+index 00000000..e0a45784
+--- /dev/null
++++ b/test/registered/mem_cache/test_thp_alloc_mmap.py
+@@ -0,0 +1,111 @@
++"""THP host-pool allocator mode (SGLANG_HUGEPAGE_SIZE=THP): the new alloc_mmap
++branch must return a working tensor backed by transparent huge pages, fully
++pre-faulted, with plain mode untouched. CPU-only.
++
++  python3 -m pytest test/registered/mem_cache/test_thp_alloc_mmap.py -v   (from work/)
++"""
++import os
++import sys
++
++import pytest
++
++sys.path.insert(0, os.getcwd())
++import torch
++
++from sglang.srt.environ import envs
++from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
++    _probe_thp_capability,
++    alloc_mmap,
++)
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
++
++pytestmark = pytest.mark.skipif(
++    not sys.platform.startswith("linux"), reason="smaps/mincore are Linux-only"
++)
++
++DIMS, DTYPE = (64, 1 << 20), torch.uint8  # 64 MiB
++GROWTH_KB = 60 * 1024  # >= 60 MiB of the 64 MiB must land on huge pages
++
++thp_capable = pytest.mark.skipif(
++    not _probe_thp_capability(),
++    reason="kernel transparent_hugepage not [madvise]/[always]",
++)
++
++
++def resident_frac(tensor):
++    import ctypes, mmap as _mmap
++
++    libc = ctypes.CDLL("libc.so.6", use_errno=True)
++    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
++    addr, length = tensor.data_ptr(), tensor.numel() * tensor.element_size()
++    npages = (length + _mmap.PAGESIZE - 1) // _mmap.PAGESIZE
++    vec = ctypes.create_string_buffer(npages)
++    assert libc.mincore(ctypes.c_void_p(addr), ctypes.c_size_t(length), vec) == 0
++    return sum(b & 1 for b in vec.raw) / npages
++
++
++def anon_huge_kb():
++    return sum(
++        int(l.split()[1])
++        for l in open("/proc/self/smaps")
++        if l.startswith("AnonHugePages:")
++    )
++
++
++def test_plain_mode_off_override():
++    # OFF = the explicit stock-plain opt-out (capability gate defaults THP on
++    # boxes with anon-THP; PR rule: env is override-only).
++    with envs.SGLANG_HUGEPAGE_SIZE.override("OFF"):
++        t0 = alloc_mmap(DIMS, DTYPE)
++    assert t0.shape == DIMS and t0.dtype == DTYPE
++
++
++@thp_capable
++def test_capability_default_is_thp(monkeypatch):
++    monkeypatch.delenv("SGLANG_HUGEPAGE_SIZE", raising=False)
++    pre = anon_huge_kb()
++    td = alloc_mmap(DIMS, DTYPE)  # env unset -> capability default = THP
++    assert anon_huge_kb() - pre >= GROWTH_KB, "capability default did not take THP"
++    del td
++
++
++@thp_capable
++def test_thp_override_backing_and_contents():
++    pre = anon_huge_kb()
++    with envs.SGLANG_HUGEPAGE_SIZE.override("THP"):
++        t1 = alloc_mmap(DIMS, DTYPE)
++    assert t1.shape == DIMS and t1.dtype == DTYPE
++    t1.fill_(173)
++    assert int(t1[5, 12345]) == 173 and int(t1.sum()) == 173 * t1.numel() % (1 << 63)
++    grew = anon_huge_kb() - pre
++    assert grew >= GROWTH_KB, f"THP backing missing: AnonHugePages grew only {grew} kB"
++    t1[0, 0] = 7
++    assert int(t1[0, 0]) == 7
++
++
++@thp_capable
++@pytest.mark.parametrize("mode,eager", [("parallel:4", True), ("lazy", False)])
++def test_populate_modes(monkeypatch, mode, eager):
++    # parallel must populate eagerly; lazy must still give THP backing on
++    # first touch (MADV_HUGEPAGE precedes the faults).
++    monkeypatch.setenv("SGLANG_THP_POPULATE", mode)
++    pre = anon_huge_kb()
++    with envs.SGLANG_HUGEPAGE_SIZE.override("THP"):
++        t2 = alloc_mmap(DIMS, DTYPE)
++    grew = anon_huge_kb() - pre
++    if eager:
++        assert grew >= GROWTH_KB, f"{mode}: eager populate missing ({grew} kB)"
++        assert resident_frac(t2) >= 0.999, f"{mode}: not fully resident pre-register"
++    else:
++        assert resident_frac(t2) < 0.01, f"{mode}: lazy unexpectedly resident pre-touch"
++    t2.fill_(91)
++    assert int(t2[5, 999]) == 91
++    grew_after = anon_huge_kb() - pre
++    assert grew_after >= GROWTH_KB, f"{mode}: no THP after touch ({grew_after} kB)"
++    assert resident_frac(t2) >= 0.999, f"{mode}: not fully resident after touch"
++
++
++if __name__ == "__main__":
++    raise SystemExit(pytest.main([__file__, "-v"]))

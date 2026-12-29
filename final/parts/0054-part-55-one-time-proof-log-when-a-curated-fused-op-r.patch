@@ -1,0 +1,70 @@
+From 6101235a862d55a1e337b01f4c76184dd1b0cd9d Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:53 +0000
+Subject: [PATCH 054/103] part 55: one-time proof log when a curated fused-op
+ rule applies
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/kernels/ops/muse_spark/fused_op_tuning.py | 11 +++++++++++
+ sglang/srt/rocm_muse_spark/fused_op_tuning.py    | 11 +++++++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/sglang/kernels/ops/muse_spark/fused_op_tuning.py b/sglang/kernels/ops/muse_spark/fused_op_tuning.py
+index c44403ce..6fb584d8 100644
+--- a/sglang/kernels/ops/muse_spark/fused_op_tuning.py
++++ b/sglang/kernels/ops/muse_spark/fused_op_tuning.py
+@@ -20,6 +20,8 @@ from typing import Callable
+ 
+ import torch
+ 
++from sglang.srt.utils.active_log import log_once
++
+ # Shares the curated-config tree with the FlashInfer autotune configs in srt/.
+ _CONFIG_DIR = (
+     Path(__file__).resolve().parents[3]
+@@ -88,6 +90,15 @@ def _resolve(
+ ) -> dict:
+     for predicate, config in _load(hardware_key).get(op_name, ()):
+         if predicate(shape):
++            # one-time proof that a curated (non-default) rule is applied in this process
++            log_once(
++                f"fused_op_tuning:{op_name}:{hardware_key}",
++                "[fused_op_tuning] %s rule active %s (device %s, shape %s)",
++                op_name,
++                config,
++                hardware_key,
++                shape,
++            )
+             return {**defaults, **config}
+     return dict(defaults)
+ 
+diff --git a/sglang/srt/rocm_muse_spark/fused_op_tuning.py b/sglang/srt/rocm_muse_spark/fused_op_tuning.py
+index 49773d1f..a5ef25ce 100644
+--- a/sglang/srt/rocm_muse_spark/fused_op_tuning.py
++++ b/sglang/srt/rocm_muse_spark/fused_op_tuning.py
+@@ -20,6 +20,8 @@ from pathlib import Path
+ 
+ import torch
+ 
++from sglang.srt.utils.active_log import log_once
++
+ # Shares the curated-config tree with the FlashInfer autotune configs; this module
+ # lives in srt/ops/, so parent.parent == srt/.
+ _CONFIG_DIR = (
+@@ -86,6 +88,15 @@ def _resolve(
+ ) -> dict:
+     for predicate, config in _load(hardware_key).get(op_name, ()):
+         if predicate(shape):
++            # one-time proof that a curated (non-default) rule is applied in this process
++            log_once(
++                f"fused_op_tuning:{op_name}:{hardware_key}",
++                "[fused_op_tuning] %s rule active %s (device %s, shape %s)",
++                op_name,
++                config,
++                hardware_key,
++                shape,
++            )
+             return {**defaults, **config}
+     return dict(defaults)
+ 

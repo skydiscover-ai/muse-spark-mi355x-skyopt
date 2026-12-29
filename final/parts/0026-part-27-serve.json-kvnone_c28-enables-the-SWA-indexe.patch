@@ -1,0 +1,26 @@
+From d3316322776ccdc120bcf8e4d380596521bbff23 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:23 +0000
+Subject: [PATCH 026/103] part 27: serve.json kvnone_c28 enables the
+ SWA-indexed DFLASH draft KV pool (SGLANG_ENABLE_DFLASH_SWA_DRAFT_KV=1)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/serve.json b/serve.json
+index 695d661e..dedd186f 100644
+--- a/serve.json
++++ b/serve.json
+@@ -149,7 +149,9 @@
+       "swa-full-tokens-ratio": "0.3",
+       "schedule-policy": "shortest-prefill-first"
+     },
+-    "env": {}
++    "env": {
++      "SGLANG_ENABLE_DFLASH_SWA_DRAFT_KV": "1"
++    }
+   },
+   "hicache_c48": {
+     "args": {

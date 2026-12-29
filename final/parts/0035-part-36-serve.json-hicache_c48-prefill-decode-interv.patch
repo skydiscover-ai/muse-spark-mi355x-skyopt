@@ -1,0 +1,24 @@
+From fffc6178fa9485434d0402b8c3de3d18db2398bc Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:24 +0000
+Subject: [PATCH 035/103] part 36: serve.json hicache_c48
+ prefill-decode-interval 64
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/serve.json b/serve.json
+index dedd186f..d5f514d3 100644
+--- a/serve.json
++++ b/serve.json
+@@ -159,7 +159,7 @@
+       "max-running-requests": "32",
+       "cuda-graph-max-bs-decode": "32",
+       "stream-interval": "20",
+-      "prefill-decode-interval": "0"
++      "prefill-decode-interval": "64"
+     },
+     "env": {}
+   },

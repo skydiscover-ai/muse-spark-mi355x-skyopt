@@ -1,0 +1,452 @@
+From f9f760e577d11dea2af4f93dc6902c2f55ea3a86 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sun, 1 Nov 2026 02:49:50 +0000
+Subject: [PATCH 020/103] part 21: test: the native-A4 prefill requantization
+ equals the seed's compact-A4 requantization bit for bit
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ops/muse_spark/a4_requant_shim.cuh        |  32 ++
+ .../muse_spark/test_muse_a4_requant_seed.py   | 394 ++++++++++++++++++
+ 2 files changed, 426 insertions(+)
+ create mode 100644 test/registered/kernels/ops/muse_spark/a4_requant_shim.cuh
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_muse_a4_requant_seed.py
+
+diff --git a/test/registered/kernels/ops/muse_spark/a4_requant_shim.cuh b/test/registered/kernels/ops/muse_spark/a4_requant_shim.cuh
+new file mode 100644
+index 00000000..ba0dc377
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/a4_requant_shim.cuh
+@@ -0,0 +1,32 @@
++// TEST-ONLY shim (v6 review A1): the HIP native-A4 gate/up epilogue's stage-2 requant applied to a given fp32 tile.
++// Compiled only by test_muse_a4_requant_seed.py, through load_jit, after muse_spark/mxfp4_a4_grouped.cuh in the
++// same translation unit. It calls that header's own bf16_round / mx_exponent / e2m1 and repeats the epilogue's
++// statements (mxfp4_a4_grouped.cuh, the GU branch of `epilogue`) one 32-value MX block per thread. The test pins
++// those statements in the served header's text, so the shim and the epilogue cannot drift apart silently.
++// The served kernels are not modified.
++
++extern "C" __global__ void w02_a4_requant_k(const float* x, uint8_t* q, uint8_t* s, int nblocks) {
++    const int b = blockIdx.x * blockDim.x + threadIdx.x;
++    if (b >= nblocks) return;
++    float h[32];
++    float amax = 0.f;
++    for (int i = 0; i < 32; ++i) {
++        h[i] = bf16_round(x[(size_t)b * 32 + i]);  // epilogue: h[t][i] = bf16_round(gt * sg * up)
++        amax = fmaxf(amax, fabsf(h[i]));           // epilogue: fmaxf over |h| (lanes, then shuffles)
++    }
++    const int ex = mx_exponent(amax);
++    const float qs = __uint_as_float((uint32_t)(127 - ex) << 23);
++    for (int i = 0; i < 16; ++i)  // epilogue: pk |= e2m1(h * qs) << (4 * i): even column in the low nibble
++        q[(size_t)b * 16 + i] = (uint8_t)(e2m1(h[2 * i] * qs) | (e2m1(h[2 * i + 1] * qs) << 4));
++    s[b] = (uint8_t)(ex + 127);
++}
++
++namespace sglang {
++
++void w02_a4_requant(tvm::ffi::TensorView x, tvm::ffi::TensorView q, tvm::ffi::TensorView s, int64_t nblocks) {
++  host::LaunchKernel(dim3(static_cast<unsigned>((nblocks + 255) / 256)), dim3(256), x.device())(
++      w02_a4_requant_k, static_cast<const float*>(x.data_ptr()), static_cast<uint8_t*>(q.data_ptr()),
++      static_cast<uint8_t*>(s.data_ptr()), static_cast<int>(nblocks));
++}
++
++}  // namespace sglang
+diff --git a/test/registered/kernels/ops/muse_spark/test_muse_a4_requant_seed.py b/test/registered/kernels/ops/muse_spark/test_muse_a4_requant_seed.py
+new file mode 100644
+index 00000000..45d4fd63
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_muse_a4_requant_seed.py
+@@ -0,0 +1,394 @@
++"""v6 review A1: the native-A4 prefill stage-2 requant equals the seed's compact-A4 requant bit for bit (test only).
++
++The seed's compact-A4 expert kernel requantizes the activated gate/up tile as (seed mxfp4_compact_a4_moe.py:173-174,
++in tree mxfp4_compact_a4_moe.py `_expert_a4`):
++    activated = (acc * tl.sigmoid(acc) * up).to(tl.bfloat16).to(tl.float32)
++    q, s = _mxfp4_quant_op(activated, BN, BM, 32)
++The native-A4 prefill has two implementations of that step: the Triton A4 gate/up GEMM epilogue
++(muse_moe_triton.fused_moe_gemm_kernel, OUT_FP4) and the HIP grouped gate/up epilogue (mxfp4_a4_grouped.cuh:
++bf16_round, mx_exponent, e2m1). The tests:
++  1. source pins: both Triton epilogues are the seed's two statements over aiter's _mxfp4_quant_op (same import),
++     and the HIP epilogue still contains the statements the test shim repeats;
++  2. function level: crafted fp32 tiles (e2m1 ties, saturation, block-amax mantissas at the 1.5 / 1.75 rounding
++     boundaries and one bf16 ulp either side, fp32 amax values that bf16 rounds across a boundary, bf16 ties,
++     +0 / -0 / all-zero blocks, denormals, FLT_MIN, 2^+-126 magnitudes, random dynamic range, random finite bit
++     patterns) through the seed's statements (a Triton kernel) and through the HIP epilogue's device functions
++     (a4_requant_shim.cuh): fp4 bytes and e8m0 bytes identical;
++  3. end to end on the served kernels: gate/up GEMMs whose fp32 accumulators are read back, the seed's statements
++     applied to those accumulators, against the served Triton OUT_FP4 bytes and the served HIP gate/up bytes; the
++     crafted weights put chosen fp32 values into the activations (gate = 32 exactly, so SiLU(gate) = 32, and
++     up = a chosen 20-bit dyadic value), with coverage counters that fail the test if a case class went unhit.
++
++One GPU (gfx950): python3 -m pytest -q test/registered/kernels/ops/muse_spark/test_muse_a4_requant_seed.py
++"""
++
++import pathlib
++import re
++import struct
++
++import pytest
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=120, stage="jit-kernel-unit", runner_config="amd")
++
++ROOT = pathlib.Path(__file__).resolve().parents[5]
++SHIM = pathlib.Path(__file__).resolve().parent / "a4_requant_shim.cuh"
++TRITON_EPI = ROOT / "sglang/srt/rocm_muse_spark/muse_moe_triton.py"
++SEED_EPI = ROOT / "sglang/kernels/ops/moe/mxfp4_compact_a4_moe.py"
++HIP_EPI = ROOT / "sglang/kernels/jit/csrc/muse_spark/mxfp4_a4_grouped.cuh"
++AITER_IMPORT = "from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op"
++
++E, START, TOPK, ROWS = 32, 160, 8, 2048
++TIES = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5)
++BOUND = (1.0, 1.4921875, 1.5, 1.5078125, 1.7421875, 1.75, 1.7578125, 1.9921875)  # amax mantissas (bf16 grid)
++
++
++def _gpu():
++    return torch.cuda.is_available() and torch.version.hip is not None
++
++
++def _norm(s):
++    return re.sub(r"\s+", " ", s)
++
++
++# ---------------------------------------------------------------------------------------------------- 1. source pins
++def test_source_pins():
++    tri, seed, hipc = (_norm(p.read_text()) for p in (TRITON_EPI, SEED_EPI, HIP_EPI))
++    for src in (tri, seed):
++        assert AITER_IMPORT in src
++    assert "activated = (acc * tl.sigmoid(acc) * up).to(tl.bfloat16).to(tl.float32)" in seed
++    assert "q, s = _mxfp4_quant_op(activated, BN, BM, 32)" in seed
++    assert "acc = acc * tl.sigmoid(acc) * acc2" in tri
++    assert "act = acc.to(tl.bfloat16).to(tl.float32) q, s = _mxfp4_quant_op(act, BLOCK_N, BLOCK_M, 32)" in tri
++    for stmt in (
++        "h[t][i] = bf16_round(gt * sg * acc[2 + t][m][i]);",
++        "amax = fmaxf(amax, fmaxf(fabsf(h[0][i]), fabsf(h[1][i])));",
++        "const int ex = mx_exponent(amax);",
++        "const float qs = __uint_as_float((uint32_t)(127 - ex) << 23);",
++        "pk |= e2m1(h[t][i] * qs) << (4 * i);",
++        "(uint8_t)(ex + 127);",
++    ):
++        assert stmt in hipc, stmt
++
++
++# ------------------------------------------------------------------------------------- the seed's statements (Triton)
++if _gpu():
++    import triton
++    import triton.language as tl
++    from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
++
++    @triton.jit
++    def _seed_requant(X, Q, S, ROWS_, LDX, UP_OFF, SILU: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
++        """The seed's two statements on fp32 rows: SILU reads gate at columns [0, N) and up at [UP_OFF, UP_OFF + N)
++        (seed line 173 verbatim); else X already holds the activated fp32 values (line 173 after its SiLU-and-mul)."""
++        pm = tl.program_id(0)
++        pn = tl.program_id(1)
++        r = pm * BM + tl.arange(0, BM)
++        c = pn * BN + tl.arange(0, BN)
++        ok = r < ROWS_
++        acc = tl.load(X + r[:, None].to(tl.int64) * LDX + c[None, :], mask=ok[:, None], other=0.0)
++        if SILU:
++            up = tl.load(X + r[:, None].to(tl.int64) * LDX + UP_OFF + c[None, :], mask=ok[:, None], other=0.0)
++            activated = (acc * tl.sigmoid(acc) * up).to(tl.bfloat16).to(tl.float32)
++        else:
++            activated = acc.to(tl.bfloat16).to(tl.float32)
++        q, s = _mxfp4_quant_op(activated, BN, BM, 32)
++        pn2 = pn * (BN // 2) + tl.arange(0, BN // 2)
++        sn = pn * (BN // 32) + tl.arange(0, BN // 32)
++        nq = tl.num_programs(1) * (BN // 2)
++        ns = tl.num_programs(1) * (BN // 32)
++        tl.store(Q + r[:, None].to(tl.int64) * nq + pn2[None, :], q, mask=ok[:, None])
++        tl.store(S + r[:, None].to(tl.int64) * ns + sn[None, :], s, mask=ok[:, None])
++
++
++def seed_requant(x, n, silu=False):
++    """x: fp32 [rows, >= n] (SILU: gate [:, :n], up [:, n:2n]) -> (fp4 bytes [rows, n / 2], e8m0 [rows, n / 32])."""
++    rows = x.shape[0]
++    q = torch.zeros((rows, n // 2), dtype=torch.uint8, device=x.device)
++    s = torch.zeros((rows, n // 32), dtype=torch.uint8, device=x.device)
++    bm, bn = 16, 128
++    _seed_requant[(triton.cdiv(rows, bm), n // bn)](x, q, s, rows, x.stride(0), n, SILU=silu, BM=bm, BN=bn)
++    return q, s
++
++
++# ------------------------------------------------------------------------------------------------- 2. function level
++def _f32(bits):
++    return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
++
++
++def _crafted_blocks(gen):
++    blocks = []
++
++    def add(vals):
++        vals = list(vals)
++        blocks.append((vals * (32 // len(vals) + 1))[:32])
++
++    ulp = {0.25: 2.0**-9, 0.75: 2.0**-8, 1.25: 2.0**-7, 1.75: 2.0**-7, 2.5: 2.0**-6, 3.5: 2.0**-6, 5.0: 2.0**-5}
++    for p in (-120, -40, -3, 0, 7, 60, 120):
++        sc = 2.0**p
++        add([4.0 * sc] + [t * sc for t in TIES])  # e2m1 ties at scale 1 (x 2^p)
++        add([4.0 * sc] + [(t + ulp[t]) * sc for t in TIES] + [(t - ulp[t]) * sc for t in TIES])
++        add([6.0 * sc, 5.0 * sc, (5.0 + ulp[5.0]) * sc, (5.0 - ulp[5.0]) * sc] + [t * sc for t in TIES])
++        add([-4.0 * sc] + [-t * sc for t in TIES] + [t * sc for t in TIES])
++        for a in (6.25, 6.5, 6.9375, 6.96875):  # saturation: amax mantissa in [1.5, 1.75)
++            add([a * sc, 6.0 * sc, 6.0625 * sc, 6.125 * sc, -a * sc, 5.5 * sc, 3.0 * sc])
++        for m in BOUND:  # rounded-amax boundaries (1.5, 1.75) and one bf16 ulp either side
++            add([4.0 * m * sc, 6.0 * sc, 4.0 * sc, 1.25 * sc, -0.75 * sc, 0.25 * sc])
++            add([m * sc, 0.5 * m * sc, 0.375 * sc, 0.0])
++        for a in (7.0 - 2.0**-16, 5.984375, 5.984375 + 2.0**-16, 5.984375 - 2.0**-16, 6.99999):  # bf16 crosses
++            add([a * sc, 5.0 * sc, 3.5 * sc, 1.75 * sc])
++        add([(4 + k / 32 + 1 / 64) * sc for k in range(32)])  # bf16 ties, both parities
++        add([(1 + k / 128 + 1 / 256) * sc for k in range(32)])
++    add([0.0])
++    add([-0.0])
++    add([0.0, -0.0, 1.0, -1.0, -0.0, 0.0, 0.1, -0.1])
++    add([-1e-30, 1e-30, 4.0, -4.0])  # tiny values beside a large amax: e2m1 zero codes with both signs
++    # denormals
++    add([_f32(0x7FFFFF), _f32(0x800000), _f32(0x1), _f32(0x400000), _f32(0x80400000), _f32(0x200000)])
++    add([1.0, _f32(0x7FFFFF), _f32(0x80000001), _f32(0x3FFFFF)])
++    add([_f32(0x800000) * 1.75, _f32(0x700000), _f32(0x5FFFFF)])
++    add([_f32(0x00C00000), _f32(0x00A00000), -_f32(0x00E00000)])  # amax 2^-126 x mantissa near boundaries
++    add([2.0**126 * 1.9921875, 2.0**126, -(2.0**125)])  # large magnitude
++    den = torch.randint(1, 0x800000, (64, 32), generator=gen, dtype=torch.int64)
++    den = den | (torch.randint(0, 2, (64, 32), generator=gen, dtype=torch.int64) << 31)
++    for row in den.tolist():
++        add([_f32(b) for b in row])
++    t = torch.tensor(blocks, dtype=torch.float32)
++    return torch.cat([t, -t, t * torch.where(torch.arange(32) % 2 == 0, 1.0, -1.0)])
++
++
++def _random_blocks(gen, n):
++    a = torch.randn(n, 32, generator=gen) * torch.exp2(torch.randint(-30, 31, (n, 1), generator=gen).float())
++    bits = torch.randint(0, 0x7F000000, (2 * n, 32), generator=gen, dtype=torch.int64)  # finite, |x| < 2^127
++    bits = bits | (torch.randint(0, 2, (2 * n, 32), generator=gen, dtype=torch.int64) << 31)
++    b = (bits - (bits >> 31) * (1 << 32)).to(torch.int32).view(torch.float32)
++    return torch.cat([a, b])
++
++
++def _hip_requant(x):
++    from sglang.kernels.jit.utils import load_jit
++
++    mod = load_jit(
++        "w02_a4_requant_shim",
++        cuda_files=["muse_spark/mxfp4_a4_grouped.cuh", str(SHIM)],
++        cuda_wrappers=[("requant", "w02_a4_requant")],
++    )
++    nb = x.numel() // 32
++    q = torch.zeros((nb, 16), dtype=torch.uint8, device=x.device)
++    s = torch.zeros((nb,), dtype=torch.uint8, device=x.device)
++    mod.requant(x.contiguous(), q, s, nb)
++    return q, s
++
++
++def _diff_report(x, qa, sa, qb, sb):
++    bad = ((qa != qb).any(dim=1) | (sa != sb)).nonzero().flatten()
++    out = []
++    for b in bad[:6].tolist():
++        bits = [hex(v & 0xFFFFFFFF) for v in x[b].view(torch.int32).tolist()]
++        out.append(f"block {b}: e8m0 {int(sa[b])} vs {int(sb[b])}; fp4 {qa[b].tolist()} vs {qb[b].tolist()}; x {bits}")
++    return f"{bad.numel()} blocks differ\n" + "\n".join(out)
++
++
++@pytest.mark.skipif(not _gpu(), reason="needs a ROCm GPU")
++@torch.no_grad()
++def test_hip_requant_equals_seed_recipe_on_crafted_tiles():
++    from sglang.kernels.ops.moe import mxfp4_a4_grouped as hip
++
++    if hip.unavailable_reason() is not None:
++        pytest.skip(f"HIP A4 kernels unavailable: {hip.unavailable_reason()}")
++    gen = torch.Generator().manual_seed(21)
++    x = torch.cat([_crafted_blocks(gen), _random_blocks(gen, 4096)])
++    pad = (-x.shape[0]) % 64
++    x = torch.cat([x, torch.zeros(pad, 32)]).cuda()
++    nb = x.shape[0]
++    q_seed, s_seed = seed_requant(x.view(nb // 4, 128), 128)
++    q_seed, s_seed = q_seed.view(nb, 16), s_seed.view(nb)
++    q_hip, s_hip = _hip_requant(x)
++    assert torch.equal(q_hip, q_seed) and torch.equal(s_hip, s_seed), _diff_report(x, q_hip, s_hip, q_seed, s_seed)
++    # coverage of the crafted classes (on the bf16-rounded tile)
++    hb = x.bfloat16().float()
++    _assert_coverage(hb.view(-1, 32), x.view(torch.int32).view(-1, 32), denormals=True)
++
++
++def _assert_coverage(hb, xbits, denormals):
++    """hb: bf16-rounded tile as fp32 [blocks, 32]; xbits: the fp32 input bits [blocks, 32]."""
++    amax = hb.abs().amax(dim=1)
++    ab = amax.view(torch.int32).long()
++    rnd = (ab + 0x200000) & 0xFF800000
++    e = (((rnd >> 23) & 0xFF) - 129).clamp(-127, 127)
++    qx = hb.double() * torch.exp2(-e.double())[:, None]
++    aq = qx.abs()
++    cov = {
++        "e2m1_ties": int(sum((aq == t).sum() for t in TIES + (5.0,))),
++        "saturated": int((aq > 6).sum()),
++        "bf16_ties": int(((xbits & 0xFFFF) == 0x8000).sum()),
++        "zero_blocks": int((amax == 0).sum()),
++    }
++    for m in (0x3F0000, 0x400000, 0x5F0000, 0x600000):
++        cov[f"amax_mant_{m:#x}"] = int(((ab & 0x7FFFFF) == m).sum())
++    if denormals:
++        cov["denormal_inputs"] = int((((xbits >> 23) & 0xFF) == 0).logical_and((xbits & 0x7FFFFF) != 0).sum())
++    missing = [k for k, v in cov.items() if v == 0]
++    assert not missing, f"case classes not hit: {missing} (coverage {cov})"
++
++
++# --------------------------------------------------------------------------------------- 3. served kernels end to end
++def _crafted_weights(dev):
++    """w13 / s13 / tokens whose gate accumulators are exactly 32 and up accumulators chosen 20-bit dyadic values.
++    Token t uses lane j = t % 32 of every K block (activation code 1.0, scale 2^0); gate rows: lane-wide 4.0 x 2^3 in
++    K block 0; up row n, lane j: bit (19 - kb) of the mantissa m[e, n, j] as code +-1.0 in K block kb (kb < 20), with
++    the row's scale 2^(X[e, n] - kb), so up = +-m 2^(X - 19) and the activated value is +-m 2^(X - 14)."""
++    g = torch.Generator().manual_seed(7)
++    I = 4096
++    nbk = I // 32
++    r = torch.zeros(E, nbk, 32, 32, dtype=torch.float64)  # [e, n block, element i, lane j]: value / 2^P, < 16
++    neg = torch.randint(0, 2, (E, nbk, 32, 32), generator=g).bool()
++
++    def rnd(lo, hi, shape):
++        return lo + (hi - lo) * torch.rand(shape, generator=g, dtype=torch.float64)
++
++    shape = (E, nbk, 32)
++    for j in range(32):
++        if j < 4:
++            v = torch.tensor([4.0] + [TIES[k % 6] for k in range(31)], dtype=torch.float64)
++            if j >= 2:
++                v = v[torch.randperm(32, generator=g)]
++            r[..., j] = v
++        elif j < 6:
++            v = [6.0, 5.0, 5.0 + 2**-5, 5.0 - 2**-5] + [TIES[k % 6] for k in range(28)]
++            r[..., j] = torch.tensor(v, dtype=torch.float64)
++        elif j < 10:
++            a = (6.25, 6.5, 6.9375, 6.96875)[j - 6]
++            r[..., j] = rnd(5.5, a, shape)
++            r[..., 0, j] = a
++        elif j < 18:
++            a = 4.0 * BOUND[j - 10]
++            r[..., j] = rnd(0.0, a, shape)
++            r[..., 0, j] = a
++        elif j < 20:
++            a = 7.0 - 2.0**-16 if j == 18 else 5.984375
++            r[..., j] = rnd(0.0, 5.0, shape)
++            r[..., 0, j] = a
++            r[..., 1, j] = a + 2.0**-16
++        elif j == 20:
++            r[..., j] = torch.tensor([4 + k / 32 + 1 / 64 for k in range(32)], dtype=torch.float64)
++        elif j == 21:
++            r[..., j] = torch.tensor([1 + k / 128 + 1 / 256 for k in range(32)], dtype=torch.float64)
++        elif j == 22:
++            r[..., j] = 0.0
++        elif j == 23:
++            r[..., j] = rnd(0.0, 8.0, shape) * (torch.rand(shape, generator=g) < 0.5)
++        else:
++            m = torch.randint(0, 1 << 20, shape, generator=g) >> torch.randint(0, 20, shape, generator=g)
++            r[..., j] = m.double() / 2**16
++    m = torch.floor(r * 2**16).long()  # random values onto the 2^-16 grid; the crafted values are on it already
++    assert int(m.max()) < (1 << 20)
++    neg &= m > 0
++    m = m.reshape(E, I, 32)  # n = 32 * block + i
++    neg = neg.reshape(E, I, 32)
++    xb = torch.randint(-60, 61, (E, nbk), generator=g)
++    xb[:, 0::16] = -107  # tiny magnitudes (scale field 1 at kb = 19)
++    xb[:, 1::16] = 110  # large magnitudes
++    x = xb.repeat_interleave(32, dim=1)  # [E, I]
++
++    w13 = torch.zeros(E, 2 * I, 2048, dtype=torch.uint8)
++    s13 = torch.full((E, 2 * I, 128), 127, dtype=torch.uint8)
++    w13[:, :I, 0:16] = 0x66  # gate: 4.0 on every lane of K block 0
++    s13[:, :I, 0] = 130  # x 2^3 -> gate = 32
++    for kb in range(20):
++        bit = (m >> (19 - kb)) & 1
++        code = (bit * 2) | ((bit.bool() & neg).long() * 8)
++        w13[:, I:, 16 * kb : 16 * kb + 16] = (code[..., 0::2] | (code[..., 1::2] << 4)).to(torch.uint8)
++        s13[:, I:, kb] = (127 + x - kb).to(torch.uint8)
++    t = torch.arange(ROWS)
++    j = t % 32
++    aq = torch.zeros(ROWS, 2048, dtype=torch.uint8)
++    val = torch.where(j % 2 == 0, 0x02, 0x20).to(torch.uint8)
++    for kb in range(128):
++        aq[t, 16 * kb + j // 2] = val
++    aqs = torch.full((ROWS, 128), 127, dtype=torch.uint8)
++    q = t // 32
++    ids = torch.stack([(q + 4 * i) % 32 + START for i in range(TOPK)], dim=1).int()
++    return (w13.to(dev), s13.to(dev), aq.to(dev), aqs.to(dev), ids.to(dev))
++
++
++def _random_weights(dev):
++    from sglang.srt.rocm_muse_spark import mxfp4_moe
++
++    g = torch.Generator(device=dev).manual_seed(1)
++    w13 = torch.randint(0, 256, (E, 8192, 2048), dtype=torch.uint8, device=dev, generator=g)
++    s13 = torch.randint(118, 125, (E, 8192, 128), dtype=torch.uint8, device=dev, generator=g)
++    xin = (torch.randn(ROWS, 4096, device=dev, generator=g) * 0.5).bfloat16()
++    _, ids = torch.topk(torch.rand(ROWS, 256, device=dev, generator=g), TOPK, dim=1)
++    aq, aqs = (t.view(torch.uint8) for t in mxfp4_moe.quantize_rows(xin))
++    return w13, s13, aq, aqs, ids.int()
++
++
++@pytest.mark.skipif(not _gpu(), reason="needs a ROCm GPU")
++@torch.no_grad()
++@pytest.mark.parametrize("case", ["crafted", "random"])
++def test_served_requant_equals_seed_recipe(case):
++    from sglang.kernels.ops.moe import mxfp4_a4_grouped as hip
++    from sglang.srt.rocm_muse_spark import muse_moe_triton as mmt
++
++    dev = torch.device("cuda")
++    w13, s13, aq, aqs, ids = (_crafted_weights if case == "crafted" else _random_weights)(dev)
++    nv = ids.numel()
++    flat = ids.flatten()
++    loc = ((flat >= START) & (flat < START + E)).nonzero().flatten()
++    sorted_ids, expert_ids, num_post = mmt.moe_align_block_size(ids, E, START, 128, drop_nonlocal=True)
++    cfg = {**mmt._A4_LARGE, "BLOCK_M": 128}
++
++    def gemm(c, n, silu, out_scale=None):
++        mmt._launch_gemm(aq, w13, s13, c, sorted_ids, expert_ids, num_post, n, 4096, nv, TOPK, True, silu, True, cfg,
++                         a_scale=aqs, out_scale=out_scale)
++
++    gu = torch.zeros((nv, 8192), dtype=torch.float32, device=dev)  # raw gate | up accumulators
++    gemm(gu, 8192, False)
++    h = torch.zeros((nv, 4096), dtype=torch.float32, device=dev)  # the served fused SiLU-and-mul, fp32
++    gemm(h, 4096, True)
++    iq = torch.zeros((nv, 2048), dtype=torch.uint8, device=dev)  # served Triton OUT_FP4
++    isc = torch.zeros((nv, 128), dtype=torch.uint8, device=dev)
++    gemm(iq, 4096, True, out_scale=isc)
++    xs = h[loc].reshape(-1, 32)
++    q_h, s_h = seed_requant(h[loc].contiguous(), 4096)  # seed line 174 (after 173's bf16 round) on the served fp32 tile
++    assert torch.equal(iq[loc], q_h) and torch.equal(isc[loc], s_h), _diff_report(
++        xs, iq[loc].reshape(-1, 16), isc[loc].reshape(-1), q_h.reshape(-1, 16), s_h.reshape(-1))
++    q_seed, s_seed = seed_requant(gu[loc].contiguous(), 4096, silu=True)  # seed lines 173-174 verbatim on gate | up
++    assert torch.equal(iq[loc], q_seed) and torch.equal(isc[loc], s_seed), (
++        "served Triton bytes differ from the seed's full SiLU-and-mul + requant on the same gate / up accumulators")
++    if case == "crafted":
++        assert torch.equal(gu[loc][:, :4096], torch.full_like(gu[loc][:, :4096], 32.0)), "gate accumulators != 32"
++        _assert_coverage(h[loc].bfloat16().float().view(-1, 32), h[loc].view(torch.int32).view(-1, 32), denormals=False)
++
++    if hip.unavailable_reason() is not None:
++        pytest.skip(f"HIP A4 kernels unavailable: {hip.unavailable_reason()} (Triton half passed)")
++    mod = hip._module()
++    cap = sorted_ids.numel()
++    rs = (cap + 15) // 16 * 16
++    as_t = torch.zeros((hip.NSTEP, rs, 8), dtype=torch.uint8, device=dev)
++    inter = torch.zeros((cap, 2048), dtype=torch.uint8, device=dev)
++    inter_s_t = torch.zeros_like(as_t)
++    mod.ascale_t(aqs, sorted_ids, num_post, as_t, nv, TOPK, rs, (cap + 15) // 16)
++    mod.gate_up(aq, as_t, w13, s13, sorted_ids, expert_ids, num_post, inter, inter_s_t, nv, TOPK, rs,
++                hip._workgroups(aq.device))
++    kb = torch.arange(128, device=dev)
++    s_rows = inter_s_t.permute(1, 0, 2)[:, kb // 8, 2 * (kb % 4) + (kb % 8) // 4]  # [rs, 128] e8m0 per sorted row
++    npost = int(num_post[0])
++    rows = (sorted_ids[:npost] < nv).nonzero().flatten()
++    slots = sorted_ids[rows].long()
++    assert slots.numel() == loc.numel()
++    pos = torch.full((nv,), -1, dtype=torch.long, device=dev)
++    pos[loc] = torch.arange(loc.numel(), device=dev)
++    assert torch.equal(inter[rows], q_h[pos[slots]]) and torch.equal(s_rows[rows], s_h[pos[slots]]), (
++        _diff_report(h[slots].reshape(-1, 32), inter[rows].reshape(-1, 16), s_rows[rows].reshape(-1),
++                     q_h[pos[slots]].reshape(-1, 16), s_h[pos[slots]].reshape(-1)))
++    assert torch.equal(inter[rows], q_seed[pos[slots]]) and torch.equal(s_rows[rows], s_seed[pos[slots]])
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))

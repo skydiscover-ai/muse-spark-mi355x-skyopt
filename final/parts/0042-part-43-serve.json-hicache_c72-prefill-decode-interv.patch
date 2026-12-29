@@ -1,0 +1,25 @@
+From b6c5e6e0ad5a82f516438ff7424f8f83c60d398e Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 23:23:39 +0000
+Subject: [PATCH 042/103] part 43: serve.json hicache_c72
+ prefill-decode-interval 16 and swa-full-tokens-ratio 0.3
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/serve.json b/serve.json
+index 8da1d478..b15556ed 100644
+--- a/serve.json
++++ b/serve.json
+@@ -195,7 +195,8 @@
+       "max-running-requests": "36",
+       "cuda-graph-max-bs-decode": "36",
+       "stream-interval": "20",
+-      "prefill-decode-interval": "0"
++      "prefill-decode-interval": "16",
++      "swa-full-tokens-ratio": "0.3"
+     },
+     "env": {}
+   },

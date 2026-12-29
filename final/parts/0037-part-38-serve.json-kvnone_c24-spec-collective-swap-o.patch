@@ -1,0 +1,25 @@
+From 0cd395636d0ca51355354ca6ab28ed0d1d88b248 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 20:23:34 +0000
+Subject: [PATCH 037/103] part 38: serve.json kvnone_c24 spec-collective-swap
+ on
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/serve.json b/serve.json
+index 125b328c..5ab0ecad 100644
+--- a/serve.json
++++ b/serve.json
+@@ -136,7 +136,8 @@
+       "prefill-decode-interval": "0",
+       "swa-full-tokens-ratio": "0.3",
+       "schedule-policy": "shortest-prefill-first",
+-      "stream-interval": "20"
++      "stream-interval": "20",
++      "spec-collective-swap": true
+     },
+     "env": {}
+   },

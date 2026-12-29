@@ -1,0 +1,95 @@
+From ef28143ec69b96fd1e35726c5bd30761c549bd11 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:53 +0000
+Subject: [PATCH 055/103] part 56: exact verify-head GEMM pick at M24/32
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/kernels/ops/gemm/verify_width_gemm.py | 29 ++++++++++++++++++++
+ sglang/srt/rocm_muse_spark/model.py          | 22 +++++++++++----
+ 2 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/sglang/kernels/ops/gemm/verify_width_gemm.py b/sglang/kernels/ops/gemm/verify_width_gemm.py
+index d3bda935..4dc43712 100644
+--- a/sglang/kernels/ops/gemm/verify_width_gemm.py
++++ b/sglang/kernels/ops/gemm/verify_width_gemm.py
+@@ -175,3 +175,32 @@ def width_gemm(
+ 
+     config = {"kernelName": kernel, "splitK": None}
+     return solMap[libtype](x, weight, solidx, None, out_dtype, config=config)
++
++
++# (site, N, K, out, M) -> whether the pick computes the call site's own default path's exact bytes here
++_EXACT: dict = {}
++
++
++def width_gemm_is_exact(x, weight, out_dtype, reference, site: str) -> bool:
++    """Whether the width-table pick for this weight shape, output dtype and row count is byte-identical to
++    ``reference(x, weight)`` (the call site's default path) on this device: some picks keep the default kernel's
++    summation order with a faster schedule (class E), the others reorder it (class R). Decided once per key on a
++    random probe, outside graph capture (the graph runner's eager warm-up reaches every captured width first);
++    an undecided key under capture answers False, so the default path is what gets captured."""
++    key = (site, *weight.shape, _OUT.get(out_dtype), x.shape[0])
++    exact = _EXACT.get(key)
++    if exact is not None:
++        return exact
++    if torch.cuda.is_current_stream_capturing() or not width_gemm_applies(x, weight, out_dtype):
++        return False
++    gen = torch.Generator(device=x.device).manual_seed(x.shape[0])
++    probe = torch.randn(x.shape, generator=gen, device=x.device).to(x.dtype)
++    exact = torch.equal(width_gemm(probe, weight, out_dtype), reference(probe, weight))
++    _EXACT[key] = exact
++    log_once(
++        ("width_gemm_is_exact",) + key,
++        "verify_width_gemm %s pick N=%d K=%d %s M=%d: %s",
++        *key,
++        "byte-identical to the default path, ACTIVE" if exact else "not byte-identical, default path kept",
++    )
++    return exact
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index f318c078..091750d7 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -37,7 +37,11 @@ from sglang.kernels.ops.gemm.unpool_gemm_norm_residual import (
+     unpool_gemm_norm_residual,
+ )
+ from sglang.kernels.ops.gemm.resolved_a16w16 import resolve_tgemm
+-from sglang.kernels.ops.gemm.verify_width_gemm import width_gemm, width_gemm_applies
++from sglang.kernels.ops.gemm.verify_width_gemm import (
++    width_gemm,
++    width_gemm_applies,
++    width_gemm_is_exact,
++)
+ from sglang.kernels.ops.moe.mxfp4_compact_a4_moe import REPLICA_CLASSES as _REPLICA_CLASSES
+ from sglang.kernels.ops.moe.mxfp4_compact_a4_moe import REPLICA_MAX_ROWS as _REPLICA_MAX_ROWS
+ from sglang.kernels.ops.moe.mxfp4_compact_a4_moe import compact_a4_experts, replica_pair_table
+@@ -138,6 +142,10 @@ from sglang.srt.utils.active_log import log_once, seen as _proof_seen
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _lm_head_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    return torch.mm(x, weight.T, out_dtype=torch.float32)
++
++
+ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
+     """Public logits pipeline with the checkpoint-requested accumulator dtype."""
+ 
+@@ -151,11 +159,13 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
+         if not hasattr(lm_head, "weight"):
+             return super()._compute_lm_head(hidden_states, lm_head, embedding_bias)
+         output_dtype = torch.float32 if self.use_fp32_output else lm_head.weight.dtype
+-        logits = torch.mm(
+-            hidden_states.to(lm_head.weight.dtype),
+-            lm_head.weight.T,
+-            out_dtype=output_dtype,
+-        )
++        hidden_states = hidden_states.to(lm_head.weight.dtype)
++        if output_dtype == torch.float32 and width_gemm_is_exact(
++            hidden_states, lm_head.weight, torch.float32, _lm_head_mm, "lm_head"
++        ):
++            logits = width_gemm(hidden_states, lm_head.weight, torch.float32)
++        else:
++            logits = torch.mm(hidden_states, lm_head.weight.T, out_dtype=output_dtype)
+         if embedding_bias is not None:
+             logits = logits + embedding_bias
+         return logits

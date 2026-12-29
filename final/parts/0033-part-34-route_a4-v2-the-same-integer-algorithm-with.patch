@@ -1,0 +1,270 @@
+From 186cc1947b58c3b404e23e0181ac5e125d03efd0 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:24 +0000
+Subject: [PATCH 033/103] part 34: route_a4 v2, the same integer algorithm
+ with fewer dependent LDS round trips
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../kernels/jit/csrc/muse_spark/route_a4.cuh  | 203 ++++++++++--------
+ 1 file changed, 117 insertions(+), 86 deletions(-)
+
+diff --git a/sglang/kernels/jit/csrc/muse_spark/route_a4.cuh b/sglang/kernels/jit/csrc/muse_spark/route_a4.cuh
+index 5056d589..ab606523 100644
+--- a/sglang/kernels/jit/csrc/muse_spark/route_a4.cuh
++++ b/sglang/kernels/jit/csrc/muse_spark/route_a4.cuh
+@@ -85,24 +85,34 @@ __device__ void quantize(const Args& a, int idx) {
+   if ((lane & 7) == 0) a.qs[(size_t)row * 128 + seg * 8 + (lane >> 3)] = bs;
+ }
+ 
++// Inclusive prefix sum over the wave (integer: any order is exact): DPP row shifts, then the row broadcasts.
+ __device__ __forceinline__ int wave_incl_scan(int v) {
+-  const int lane = threadIdx.x;
+-#pragma unroll
+-  for (int o = 1; o < 64; o <<= 1) {
+-    const int t = __shfl_up(v, o, 64);
+-    if (lane >= o) v += t;
+-  }
++  v += __builtin_amdgcn_update_dpp(0, v, 0x111, 0xf, 0xf, false);  // row_shr:1
++  v += __builtin_amdgcn_update_dpp(0, v, 0x112, 0xf, 0xf, false);  // row_shr:2
++  v += __builtin_amdgcn_update_dpp(0, v, 0x114, 0xf, 0xf, false);  // row_shr:4
++  v += __builtin_amdgcn_update_dpp(0, v, 0x118, 0xf, 0xf, false);  // row_shr:8
++  v += __builtin_amdgcn_update_dpp(0, v, 0x142, 0xa, 0xf, false);  // row_bcast:15 into rows 1 and 3
++  v += __builtin_amdgcn_update_dpp(0, v, 0x143, 0xc, 0xf, false);  // row_bcast:31 into rows 2 and 3
+   return v;
+ }
+ 
++// Sum of v over each 32-lane half of the wave: (lanes 0..31, lanes 32..63).
++__device__ __forceinline__ void half_sums(int v, int& lo, int& hi) {
++  const int s = wave_incl_scan(v);
++  const int s31 = __builtin_amdgcn_readlane(s, 31), s63 = __builtin_amdgcn_readlane(s, 63);
++  lo = s31;
++  hi = s63 - s31;
++}
++
++// Programs 0..NL-1 keep each route's slot in registers and the rank / pair sums in uniform values (ballot counts, DPP
++// sums, one broadcast read of the pair table), so the holder choice costs few dependent LDS round trips.
+ __global__ void __launch_bounds__(64) route_a4(const Args a) {
+   const int pid = blockIdx.x, lane = threadIdx.x;
+   if (pid >= a.nl) {
+     quantize(a, pid - a.nl);
+     return;
+   }
+-  __shared__ int alt_s[256], cnt[256], gtab[256], counts[64], loc[512];
+-  __shared__ int nfix[16], rfix[16], pw[16], pmask[16];
++  __shared__ int alt_s[256], cnt[257], gtab[256], counts[64], pw[16], pmask[16];
+   const int R = a.m * 8;
+   const int nk = (a.s + 63) >> 6;  // route chunks of 64 (<= 8)
+   // ---- every global read up front (independent loads, one round trip)
+@@ -117,104 +127,125 @@ __global__ void __launch_bounds__(64) route_a4(const Args a) {
+     const int j = lane + 64 * t;
+     if (j < a.nred) { rj[t] = a.rep[j]; pairj[t] = a.pair[j]; orderj[t] = a.pair[a.nred + j]; }
+   }
+-  {
++  // ---- LDS init that needs none of them
+ #pragma unroll
+-    for (int t = 0; t < 4; ++t) { alt_s[lane + 64 * t] = alt_r[t]; cnt[lane + 64 * t] = 0; }
+-    if (lane < 16) { nfix[lane] = 0; rfix[lane] = 0; pw[lane] = 0; pmask[lane] = 0; }
+-    __syncthreads();
++  for (int t = 0; t < 4; ++t) {
++    const int e = lane + 64 * t;
++    cnt[e] = 0;
++    gtab[e] = (e >> 5) * a.nl + (e & 31);
++  }
++  if (lane == 0) cnt[256] = 0;  // routes past R
++  counts[lane] = 0;
++  if (lane < 16) { pw[lane] = 0; pmask[lane] = 0; }
+ #pragma unroll
+-    for (int k = 0; k < 8; ++k) if (idr[k] >= 0) atomicAdd(&cnt[idr[k]], 1);
+-    __syncthreads();
++  for (int t = 0; t < 4; ++t) alt_s[lane + 64 * t] = alt_r[t];
++  __syncthreads();
+ #pragma unroll
+-    for (int t = 0; t < 4; ++t) {
+-      const int e = lane + 64 * t;
+-      if (cnt[e] > 0 && alt_r[t] < 0) atomicAdd(&nfix[e >> 5], 1);
+-    }
++  for (int k = 0; k < 8; ++k)
++    if (k < nk) atomicAdd(&cnt[idr[k] >= 0 ? idr[k] : 256], 1);
++  __syncthreads();
++  // ---- loads of the experts without a replica, per home rank (expert lane + 64 t is on rank 2 t + lane / 32)
++  int c4[4];
+ #pragma unroll
+-    for (int k = 0; k < 8; ++k) if (idr[k] >= 0 && alt_s[idr[k]] < 0) atomicAdd(&rfix[idr[k] >> 5], 1);
+-    int arj[2], wrj[2], hrj[2], arrj[2];
+-    bool actj[2];
++  for (int t = 0; t < 4; ++t) c4[t] = cnt[lane + 64 * t];
++  int ld[8];
+ #pragma unroll
+-    for (int t = 0; t < 2; ++t) {
+-      const bool in = lane + 64 * t < a.nred;
+-      arj[t] = (in && rj[t] < 256) ? alt_s[rj[t]] : -1;
+-      const int nr = (in && rj[t] < 256) ? cnt[rj[t]] : 0;
+-      wrj[t] = (nr > 0 && arj[t] >= 0) ? a.a + nr : 0;
+-      actj[t] = wrj[t] > 0;
+-      hrj[t] = rj[t] / 32;
+-      arrj[t] = arj[t] >= 0 ? arj[t] / a.nl : 0;
+-      if (in) {
+-        atomicAdd(&pw[pairj[t]], wrj[t]);
+-        if (actj[t]) atomicOr(&pmask[pairj[t]], 1 << orderj[t]);
+-      }
+-    }
+-    __syncthreads();
+-    // per-pair sums and the 8 rank loads in registers (lanes 0..15 / 0..7); the 3-class split runs on shuffles
+-    const int pwr = lane < 16 ? pw[lane] : 0;
+-    const int pmr = lane < 16 ? pmask[lane] : 0;
+-    const int pcr = popc((uint32_t)pmr);
+-    int ld = lane < 8 ? a.a * nfix[lane] + rfix[lane] : 0;
+-    int nlo_r = 0;
++  for (int t = 0; t < 4; ++t) {
++    const uint64_t act = __ballot(c4[t] > 0 && alt_r[t] < 0);
++    int rlo, rhi;
++    half_sums(alt_r[t] < 0 ? c4[t] : 0, rlo, rhi);
++    ld[2 * t] = a.a * __popcll(act & 0xffffffffull) + rlo;
++    ld[2 * t + 1] = a.a * __popcll(act >> 32) + rhi;
++  }
++  // ---- replicated experts: cost, per-pair sums and active masks
++  int arj[2], hrj[2], arrj[2];
++  bool actj[2];
++#pragma unroll
++  for (int t = 0; t < 2; ++t) {
++    const bool in = lane + 64 * t < a.nred;
++    const bool home = in && rj[t] < 256;
++    arj[t] = home ? alt_s[rj[t]] : -1;
++    const int nr = home ? cnt[rj[t]] : 0;
++    const int wr = (nr > 0 && arj[t] >= 0) ? a.a + nr : 0;
++    actj[t] = wr > 0;
++    hrj[t] = rj[t] / 32;
++    arrj[t] = arj[t] >= 0 ? arj[t] / a.nl : 0;
++    const int p = in ? pairj[t] : 15;
++    atomicAdd(&pw[p], in ? wr : 0);
++    atomicOr(&pmask[p], (in && actj[t]) ? 1 << orderj[t] : 0);
++  }
++  __syncthreads();
++  int pws[12], pms[12], nlo[12];
++#pragma unroll
++  for (int p = 0; p < 12; ++p) {
++    pws[p] = pw[p];
++    pms[p] = pmask[p];
++  }
++  // ---- the 3-class split, class by class, on uniform values (each class's 4 rank pairs are disjoint)
+ #pragma unroll
+-    for (int c = 0; c < 3; ++c) {
+-      const int i = lane & 3;
++  for (int c = 0; c < 3; ++c) {
++    int wlo[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
+       const int lo_r = ((i >> c) << (c + 1)) | (i & ((1 << c) - 1));
+       const int hi_r = lo_r ^ (1 << c);
+-      const int cw = __shfl(pwr, c * 4 + i, 64);
+-      const int mm = __shfl(pcr, c * 4 + i, 64);
+-      const int l_lo = __shfl(ld, lo_r, 64), l_hi = __shfl(ld, hi_r, 64);
+-      int num = mm * (cw + l_hi - l_lo) + cw;
++      const int cw = pws[c * 4 + i];
++      const int mm = popc(static_cast<uint32_t>(pms[c * 4 + i]));
++      int num = mm * (cw + ld[hi_r] - ld[lo_r]) + cw;
+       num = num > 0 ? num : 0;
+       const int n_lo = cw > 0 ? min(exact_div(num, 2 * cw > 1 ? 2 * cw : 1), mm) : 0;
+-      const int w_lo = exact_div(n_lo * cw, mm > 1 ? mm : 1);
+-      // rank r takes its pair's share: pair index i_r, lower or upper end
+-      const int r = lane & 7;
+-      const int ir = ((r >> (c + 1)) << c) | (r & ((1 << c) - 1));
+-      const int wl = __shfl(w_lo, ir, 64), cwr = __shfl(cw, ir, 64);
+-      ld += ((r >> c) & 1) == 0 ? wl : cwr - wl;
+-      const int nl_p = __shfl(n_lo, lane & 3, 64);
+-      if (lane >= c * 4 && lane < c * 4 + 4) nlo_r += nl_p;
++      wlo[i] = exact_div(n_lo * cw, mm > 1 ? mm : 1);
++      nlo[c * 4 + i] = n_lo;
+     }
+ #pragma unroll
+-    for (int t = 0; t < 4; ++t) { const int e = lane + 64 * t; gtab[e] = (e >> 5) * a.nl + (e & 31); }
+-    __syncthreads();
+-#pragma unroll
+-    for (int t = 0; t < 2; ++t) {
+-      const int pm = __shfl(pmr, pairj[t], 64);
+-      const int nitem = __shfl(nlo_r, pairj[t], 64);
+-      if (lane + 64 * t < a.nred) {
+-        const int pos = popc((uint32_t)(pm & ((1 << orderj[t]) - 1)));
+-        const bool to_lo = actj[t] && pos < nitem;
+-        const int lo = min(hrj[t], arrj[t]);
+-        const int dest = to_lo ? lo : max(hrj[t], arrj[t]);
+-        const bool go = actj[t] && dest == arrj[t] && arrj[t] != hrj[t];
+-        if (go && rj[t] < 256) gtab[rj[t]] = arj[t];
+-      }
++    for (int i = 0; i < 4; ++i) {
++      const int lo_r = ((i >> c) << (c + 1)) | (i & ((1 << c) - 1));
++      const int hi_r = lo_r ^ (1 << c);
++      const int cw = pws[c * 4 + i];
++      ld[lo_r] += wlo[i];
++      ld[hi_r] += cw - wlo[i];
+     }
+-    __syncthreads();
++  }
++  // ---- each replicated expert's holder this step
+ #pragma unroll
+-    for (int k = 0; k < 8; ++k) {
+-      const int s = lane + 64 * k;
+-      if (k < nk) {
+-        int l = a.nl;
+-        if (idr[k] >= 0) {
+-          const int g = gtab[idr[k]];
+-          l = (g / a.nl == a.rank) ? g % a.nl : a.nl;
+-        }
+-        loc[s] = l;
+-        if (pid == 0 && s < R) a.local_ids[s] = l < a.nl ? l : (1 << 20);
+-      }
++  for (int t = 0; t < 2; ++t) {
++    int pm = 0, nitem = 0;
++#pragma unroll
++    for (int p = 0; p < 12; ++p) {
++      pm = pairj[t] == p ? pms[p] : pm;
++      nitem = pairj[t] == p ? nlo[p] : nitem;
++    }
++    if (lane + 64 * t < a.nred) {
++      const int pos = popc(static_cast<uint32_t>(pm & ((1 << orderj[t]) - 1)));
++      const bool to_lo = actj[t] && pos < nitem;
++      const int lo = min(hrj[t], arrj[t]);
++      const int dest = to_lo ? lo : max(hrj[t], arrj[t]);
++      const bool go = actj[t] && dest == arrj[t] && arrj[t] != hrj[t];
++      if (go && rj[t] < 256) gtab[rj[t]] = arj[t];
+     }
+   }
+-  counts[lane] = 0;
+   __syncthreads();
++  // ---- every route's slot on this rank (nl: computed elsewhere), in registers
++  const int base_slot = a.rank * a.nl;
++  int locr[8];
+ #pragma unroll
+-  for (int k = 0; k < 8; ++k) if (k < nk) atomicAdd(&counts[loc[lane + 64 * k]], 1);
++  for (int k = 0; k < 8; ++k) {
++    locr[k] = a.nl;
++    if (k < nk) {
++      if (idr[k] >= 0) {
++        const int d = gtab[idr[k]] - base_slot;
++        locr[k] = (d >= 0 && d < a.nl) ? d : a.nl;
++      }
++      const int s = lane + 64 * k;
++      if (pid == 0 && s < R) a.local_ids[s] = locr[k] < a.nl ? locr[k] : (1 << 20);
++      atomicAdd(&counts[locr[k]], 1);
++    }
++  }
+   __syncthreads();
+   const int blk = lane < a.nl ? (counts[lane] + a.bm - 1) / a.bm : 0;
+   const int incl = wave_incl_scan(blk);
+-  const int total = __shfl(incl, 63, 64);
+-  const int first = __shfl(incl - blk, pid, 64), nblk = __shfl(blk, pid, 64);
++  const int total = __builtin_amdgcn_readlane(incl, 63);
++  const int first = __builtin_amdgcn_readlane(incl - blk, pid), nblk = __builtin_amdgcn_readlane(blk, pid);
+   if (pid == 0) {
+     if (lane == 0) a.post[0] = total * a.bm;
+     for (int b = lane; b < a.nbb; b += 64)
+@@ -230,7 +261,7 @@ __global__ void __launch_bounds__(64) route_a4(const Args a) {
+   for (int k = 0; k < 8; ++k) {
+     if (k < nk) {
+       const int s = lane + 64 * k;
+-      const bool hit = loc[s] == pid;
++      const bool hit = locr[k] == pid;
+       const uint64_t mask = __ballot(hit);
+       const uint64_t below = mask & ((1ull << lane) - 1);
+       if (hit) a.sorted[first * a.bm + base + __popcll(below)] = s;

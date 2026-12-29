@@ -1,0 +1,800 @@
+From 8dfd8de7fc768ce8947b6f07c2167ac166176a79 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 31 Oct 2026 18:03:37 +0000
+Subject: [PATCH 002/103] part 02: integer custom all-gather, registered-pool
+ collectives, input-pool guard
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/srt/distributed/parallel_state.py      | 127 ++++++++++-
+ sglang/srt/rocm_muse_spark/model.py           |  29 ++-
+ sglang/srt/rocm_muse_spark/muse_moe_triton.py |   5 +-
+ sglang/srt/rocm_muse_spark/mxfp4_moe.py       |  14 +-
+ .../test_aiter_registered_input.py            | 211 ++++++++++++++++++
+ .../test_crossrank_invariants.py              |  81 +++++++
+ .../test_int_custom_allgather_multi_gpu.py    | 145 ++++++++++++
+ 7 files changed, 600 insertions(+), 12 deletions(-)
+ create mode 100644 test/registered/kernels/ops/communication/test_aiter_registered_input.py
+ create mode 100644 test/registered/kernels/ops/communication/test_crossrank_invariants.py
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_int_custom_allgather_multi_gpu.py
+
+diff --git a/sglang/srt/distributed/parallel_state.py b/sglang/srt/distributed/parallel_state.py
+index 6853b779..03f756ea 100644
+--- a/sglang/srt/distributed/parallel_state.py
++++ b/sglang/srt/distributed/parallel_state.py
+@@ -89,6 +89,7 @@ _is_musa = is_musa()
+ # the registered path makes peers read stale data over IPC on replay (garbage
+ # rows / NaN under DP attention + TP MoE on MI355X). Set to 0 to restore it.
+ _AITER_CAPTURE_COPY_IN = os.environ.get("SGLANG_AITER_CAPTURE_COPY_IN", "0") == "1"
++# (op, row shape, dtype) of eager collectives that found their input already in the aiter pool (logged once)
+ 
+ TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
+ 
+@@ -1052,7 +1053,12 @@ class GroupCoordinator:
+         assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
+         if outplace_all_reduce_method == "ca":
+             assert not ca_comm.disabled
+-            out = ca_comm.custom_all_reduce(input_)
++            if self._in_ca_pool(input_) and not getattr(ca_comm, "_IS_CAPTURING", False):
++                # the producer wrote the registered pool: the same kernel on the same pointer, no copy-in
++                self._log_registered_input("all_reduce", input_)
++                out = ca_comm.all_reduce(input_, registered_input=True)
++            else:
++                out = ca_comm.custom_all_reduce(input_)
+         elif outplace_all_reduce_method == "qr":
+             assert not qr_comm.disabled
+             out = qr_comm.quick_all_reduce(input_)
+@@ -1205,7 +1211,10 @@ class GroupCoordinator:
+                 # True CUDA graph warmup: avoid a different host collective.
+                 output.zero_()
+             return True
+-        ca_comm.reduce_scatter(input, output, registered=False)
++        registered = self._in_ca_pool(input)
++        if registered:
++            self._log_registered_input("reduce_scatter", input)
++        ca_comm.reduce_scatter(input, output, registered=registered)
+         return True
+ 
+     def _all_to_all_single(self, output: torch.Tensor, input: torch.Tensor) -> None:
+@@ -1303,6 +1312,40 @@ class GroupCoordinator:
+         # all_gather_reg during CUDA-graph capture, and all_gather_unreg
+         # under torch_memory_saver and other paths.
+         ca_comm = self.ca_comm
++        if (
++            is_hip()
++            and input.dtype in (torch.int64, torch.int32)
++            and input.dim() > 0
++            and input.is_contiguous()
++            and output.is_contiguous()
++            and envs.SGLANG_USE_AITER_AG.get()
++            and self._has_aiter_custom_all_gather()
++            and ca_comm.should_custom_ag(input.view(torch.bfloat16))
++        ):
++            # Integer payloads (packed top-k keys, token ids) gather as BF16 words, so the custom
++            # all-gather (f32 / f16 / bf16 only) carries them instead of an RCCL kernel; a gather only
++            # copies bytes, so the result is bitwise the same. Unlike float payloads, the pre-capture
++            # warmup must run the real gather: a zero fill is not a valid id (zero top-k keys decode
++            # to column 0x7FFFFFFF and fault the gather that consumes them).
++            if not _proof_seen("int_custom_ag"):  # one-time path-active line
++                log_once(
++                    "int_custom_ag",
++                    "Integer all-gather ACTIVE (%s, %d elements) via the aiter custom all-gather as BF16 words",
++                    input.dtype,
++                    input.numel(),
++                )
++            inp, out = input.view(torch.bfloat16), output.view(torch.bfloat16)
++            if (
++                getattr(ca_comm, "_IS_CAPTURING", False)
++                and torch.cuda.is_current_stream_capturing()
++                and not (
++                    envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get() or _AITER_CAPTURE_COPY_IN
++                )
++            ):
++                ca_comm.all_gather_reg(inp, out=out, dim=0)
++            else:
++                ca_comm.all_gather_unreg(inp, out=out, dim=0)
++            return
+         if (
+             is_hip()
+             and envs.SGLANG_USE_AITER_AG.get()
+@@ -1327,6 +1370,10 @@ class GroupCoordinator:
+                     # True CUDA graph warmup: avoid a different host collective.
+                     output.zero_()
+                 return
++            elif self._in_ca_pool(input):
++                self._log_registered_input("all_gather", input)
++                ca_comm.all_gather_reg(input, out=output, dim=0)
++                return
+             else:
+                 ca_comm.all_gather_unreg(input, out=output, dim=0)
+                 return
+@@ -1362,6 +1409,82 @@ class GroupCoordinator:
+             and hasattr(ca_comm, "all_gather_unreg")
+         )
+ 
++    def _ca_input_pool(self) -> Optional[torch.Tensor]:
++        """The aiter custom collectives' registered eager input pool as a uint8 tensor (cached), or None.
++
++        Eager aiter all-reduce / reduce-scatter / all-gather copy their input to the base of this pool and run on
++        the pool pointer; ``ca_input_buffer`` lets a producer write there directly so that copy is skipped.
++        """
++        pool = getattr(self, "_ca_pool_tensor", False)
++        if pool is not False:
++            return pool
++        pool = None
++        ca_comm = self.ca_comm
++        try:
++            buf = ca_comm._pool["input"] if hasattr(ca_comm, "_ops_all_reduce") else None
++            if buf is not None and not getattr(buf, "uncached", True):
++                pool = getattr(buf, "_buffer", None)
++                if pool is None:  # raw hipMalloc pool: a non-owning view of the fixed allocation
++                    iface = {"shape": (buf.max_size,), "typestr": "|u1", "data": (buf.data_ptr, False), "version": 3}
++                    pool = torch.as_tensor(type("_Pool", (), {"__cuda_array_interface__": iface})(), device=self.device)
++                if pool.data_ptr() != buf.data_ptr or pool.numel() < buf.max_size:
++                    pool = None
++        except Exception:  # any other communicator layout: keep the copy-in path
++            pool = None
++        self._ca_pool_tensor = pool
++        return pool
++
++    def ca_input_buffer(self, shape, dtype: torch.dtype) -> Optional[torch.Tensor]:
++        """An uninitialized ``shape`` / ``dtype`` tensor at the base of the aiter custom collectives' registered
++        input pool, for a producer whose output feeds exactly one following eager all_reduce / reduce_scatter_tensor
++        / all_gather_into_tensor of this group (nothing else may use the pool in between, and the tensor is dead
++        after that collective). The collective then runs on the same pointer and bytes it would have copied in,
++        without the copy. None (allocate normally) under graph capture, without an enabled aiter communicator, or
++        when the bytes do not fit.
++        """
++        ca_comm = self.ca_comm
++        if (
++            self.world_size == 1
++            or ca_comm is None
++            or getattr(ca_comm, "disabled", True)
++            or getattr(ca_comm, "_IS_CAPTURING", False)
++            or torch.cuda.is_current_stream_capturing()
++        ):
++            return None
++        pool = self._ca_input_pool()
++        if pool is None:
++            return None
++        numel = 1
++        for d in shape:
++            numel *= int(d)
++        nbytes = numel * dtype.itemsize
++        # the lower half only: moe_shard keeps its row buffers in the upper half (moe_shard.py _row_buffer), and the
++        # aiter eager windows never pass max_size / 2, so a producer here can never reach a peer's moe_shard rows
++        if nbytes == 0 or nbytes % 16 or nbytes > pool.numel() // 2:
++            return None
++        return pool[:nbytes].view(dtype).view(*shape)
++
++    def _in_ca_pool(self, t: torch.Tensor) -> bool:
++        """Eager input that already sits at the registered pool base (written there via ``ca_input_buffer``)."""
++        pool = getattr(self, "_ca_pool_tensor", None)
++        return (
++            pool is not None
++            and t.data_ptr() == pool.data_ptr()
++            and t.numel() * t.element_size() <= pool.numel() // 2  # the lower half, as ca_input_buffer
++            and not torch.cuda.is_current_stream_capturing()
++        )
++
++    def _log_registered_input(self, op: str, t: torch.Tensor) -> None:
++        if not _proof_seen(("registered_input", op)):  # one-time path-active line per collective
++            log_once(
++                ("registered_input", op),
++                "aiter %s registered input ACTIVE (copy-in skipped): [M, %s] %s, first M=%d",
++                op,
++                ", ".join(str(d) for d in t.shape[1:]),
++                t.dtype,
++                t.shape[0] if t.dim() else 1,
++            )
++
+     @staticmethod
+     def _deterministic_collectives_enabled() -> bool:
+         if envs.SGLANG_USE_1STAGE_ALLREDUCE.is_set():
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index f41e38bd..f01a5ebd 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -42,7 +42,7 @@ from sglang.srt.configs.muse_spark import (
+     MuseSparkTextConfig,
+     should_skip_weight_loading,
+ )
+-from sglang.srt.distributed import tensor_model_parallel_all_reduce
++from sglang.srt.distributed import get_tp_group, tensor_model_parallel_all_reduce
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.linear import (
+     MergedColumnParallelLinear,
+@@ -161,6 +161,7 @@ def _run_fused_moe(
+     post_expert_norm: nn.Module | None,
+     w13_scale: torch.Tensor | None = None,
+     w2_scale: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     if _moe_backend() == "flydsl":
+         from sglang.srt.rocm_muse_spark.muse_moe_flydsl import (
+@@ -177,6 +178,8 @@ def _run_fused_moe(
+     if w13_scale is not None or w2_scale is not None:
+         kwargs["w13_scale"] = w13_scale
+         kwargs["w2_scale"] = w2_scale
++    if out is not None and _moe_backend() != "flydsl":  # the Triton finalize writes a given destination
++        kwargs["out"] = out
+     return fused_moe(
+         hidden_states,
+         topk_scores,
+@@ -794,6 +797,7 @@ class MuseSpark1xMxfp4Experts(nn.Module):
+         topk_ids: torch.Tensor,
+         local_expert_start: int,
+         post_expert_norm: nn.Module | None,
++        out: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         if hidden_states.shape[0] == 0:
+             return hidden_states
+@@ -811,6 +815,7 @@ class MuseSpark1xMxfp4Experts(nn.Module):
+             post_expert_norm,
+             w13_scale=self.w13_weight_scale,
+             w2_scale=self.w2_weight_scale,
++            out=out,
+         )
+ 
+     _forward_capturable = forward
+@@ -957,8 +962,13 @@ class MuseSpark1xMoE(nn.Module):
+                 expert_input = None
+             else:
+                 expert_input = sp_gather(expert_input, rows)
+-            topk_ids = sp_gather(topk_ids, rows)
+-            topk_scores = sp_gather(topk_scores, rows)
++                topk_ids = sp_gather(topk_ids, rows)
++                topk_scores = sp_gather(topk_scores, rows)
++        out = None
++        if (sp is not None or self.tp_size > 1) and isinstance(self.experts, MuseSpark1xMxfp4Experts):
++            # The expert output feeds exactly one collective next (reduce-scatter of all padded rows, or the TP
++            # all-reduce): produce it in the aiter collectives' registered input pool so they skip the copy-in.
++            out = get_tp_group().ca_input_buffer((rows, self.experts.w2_weight.shape[1]), torch.bfloat16)
+         output = self.run_experts(
+             expert_input, topk_scores, topk_ids, target_verify, use_a4w4, quantized
+         )
+@@ -1026,7 +1036,8 @@ class MuseSpark1xMoE(nn.Module):
+         use_a4w4: bool,
+         quantized=None,
+     ):
+-        """This rank's experts over all given rows; per-token partial sums before the TP reduction."""
++        """This rank's experts over all given rows; per-token partial sums before the TP reduction (written into
++        ``out`` where the prefill paths can, else a new tensor; callers use the returned tensor)."""
+         if use_a4w4:
+             norm_weight, gain, has_norm = _post_expert_norm_args(self.post_expert_norm)
+             assert has_norm and norm_weight is not None
+@@ -1040,6 +1051,7 @@ class MuseSpark1xMoE(nn.Module):
+                 self.post_expert_norm.eps,
+                 gain,
+                 quantized=quantized,
++                out=out,
+             )
+         if (
+             mxfp4_moe.COMPACT_A4_ENABLED
+@@ -1075,6 +1087,15 @@ class MuseSpark1xMoE(nn.Module):
+             return self.experts(
+                 expert_input, topk_scores, topk_ids, self.post_expert_norm
+             )
++        if isinstance(self.experts, MuseSpark1xMxfp4Experts):
++            return self.experts(
++                expert_input,
++                topk_scores,
++                topk_ids,
++                self.local_expert_start,
++                self.post_expert_norm,
++                out=out,
++            )
+         return self.experts(
+             expert_input,
+             topk_scores,
+diff --git a/sglang/srt/rocm_muse_spark/muse_moe_triton.py b/sglang/srt/rocm_muse_spark/muse_moe_triton.py
+index 38b747e2..8ac5a5b1 100644
+--- a/sglang/srt/rocm_muse_spark/muse_moe_triton.py
++++ b/sglang/srt/rocm_muse_spark/muse_moe_triton.py
+@@ -825,7 +825,10 @@ def muse_moe_triton(
+         )
+         stride_yk = 0
+ 
+-    out = torch.empty((M, H), dtype=hidden_states.dtype, device=dev)
++    if out is None:
++        out = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
++    else:
++        assert out.shape == (M, H) and out.dtype == torch.bfloat16 and out.is_contiguous(), out.shape
+     has_scale = has_norm and post_norm_weight is not None
+     w_arg = post_norm_weight if has_scale else out  # dummy pointer when unused
+     finalize_norm_weighted_sum_kernel[(M,)](
+diff --git a/sglang/srt/rocm_muse_spark/mxfp4_moe.py b/sglang/srt/rocm_muse_spark/mxfp4_moe.py
+index 1be2d591..7b9ac51f 100644
+--- a/sglang/srt/rocm_muse_spark/mxfp4_moe.py
++++ b/sglang/srt/rocm_muse_spark/mxfp4_moe.py
+@@ -42,12 +42,16 @@ __all__ = [
+ 
+ 
+ def _finalize_per_slot(
+-    y, norm_weight, scores, ids, local_start, num_local_experts, eps, gain
++    y, norm_weight, scores, ids, local_start, num_local_experts, eps, gain, out=None
+ ):
+-    """Muse finalize: per-expert norm (with input scale) and route-weighted sum of per-slot rows."""
++    """Muse finalize: per-expert norm (with input scale) and route-weighted sum of per-slot rows (into ``out``, a
++    contiguous bf16 [M, H], when given)."""
+     m, topk = ids.shape
+     h = y.shape[-1]
+-    out = torch.empty((m, h), dtype=torch.bfloat16, device=ids.device)
++    if out is None:
++        out = torch.empty((m, h), dtype=torch.bfloat16, device=ids.device)
++    else:
++        assert out.shape == (m, h) and out.dtype == torch.bfloat16 and out.is_contiguous(), out.shape
+     fx, runner = muse_moe_flydsl._require_flydsl()
+     runner(
+         muse_moe_flydsl._cached_finalize_launch(h, topk, True, True, "bf16", 1),
+@@ -112,7 +116,7 @@ def quantize_rows(x):
+ 
+ 
+ def run_a4w4(
+-    x, scores, ids, experts, local_start, norm_weight, eps, gain, *, quantized=None
++    x, scores, ids, experts, local_start, norm_weight, eps, gain, *, quantized=None, out=None
+ ):
+     """a4w4 prefill experts of this rank, finalized; ``quantized`` = (fp4, scales) replaces ``x``."""
+     from aiter.fused_moe import moe_sorting
+@@ -174,5 +178,5 @@ def run_a4w4(
+         return_per_slot=True,
+     )
+     return _finalize_per_slot(
+-        y, norm_weight, scores, ids, local_start, e_local, eps, gain
++        y, norm_weight, scores, ids, local_start, e_local, eps, gain, out=out
+     )
+diff --git a/test/registered/kernels/ops/communication/test_aiter_registered_input.py b/test/registered/kernels/ops/communication/test_aiter_registered_input.py
+new file mode 100644
+index 00000000..530e46c6
+--- /dev/null
++++ b/test/registered/kernels/ops/communication/test_aiter_registered_input.py
+@@ -0,0 +1,211 @@
++"""Eager aiter collectives without the copy-in: a producer writes the registered input pool (ca_input_buffer) and the
++all-reduce / reduce-scatter / all-gather then run on that same pointer (registered_input=True / registered=True /
++all_gather_reg) instead of copying the input there first.
++
++* CPU: the GroupCoordinator dispatch with a stand-in communicator: the registered call is taken exactly for an input
++  at the pool base, never under capture, and the copy-in call (unchanged arguments) for everything else;
++  ca_input_buffer's refusals.
++* One GPU: the producers' ``out=`` (Muse Triton MoE finalize, FlyDSL per-slot finalize) write bytes equal to their
++  default allocation.
++The 8-rank byte equality of the collectives (pool-written vs copied-in input) is test_aiter_registered_input_tp8.py.
++
++python3 -m pytest -q test/registered/kernels/ops/communication/test_aiter_registered_input.py
++"""
++
++import pytest
++import torch
++
++from sglang.srt.distributed import parallel_state as ps
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
++
++
++class _Buf:
++    def __init__(self, size):
++        self._buffer = torch.zeros(size, dtype=torch.uint8)
++        self.data_ptr = self._buffer.data_ptr()
++        self.max_size = size
++        self.uncached = False
++
++
++class _CA:
++    disabled = False
++    _IS_CAPTURING = False
++    _ops_all_reduce = object()
++
++    def __init__(self, size=1 << 16):
++        self._pool = {"input": _Buf(size)}
++        self.calls = []
++
++    def should_custom_ar(self, inp, prefill_support=False):
++        return True
++
++    def should_custom_ag(self, inp):
++        return True
++
++    def all_reduce(self, inp, *, out=None, use_new=True, open_fp8_quant=False, registered_input=False):
++        self.calls.append(("all_reduce", registered_input, use_new, open_fp8_quant))
++        return inp.clone()
++
++    def custom_all_reduce(self, inp, use_new=True, open_fp8_quant=False):
++        self.calls.append(("custom_all_reduce",))
++        return inp.clone()
++
++    def reduce_scatter(self, inp, out, dim=0, *, registered=False):
++        self.calls.append(("reduce_scatter", registered))
++
++    def all_gather_reg(self, inp, out=None, dim=0):
++        self.calls.append(("all_gather_reg",))
++
++    def all_gather_unreg(self, inp, out=None, dim=0):
++        self.calls.append(("all_gather_unreg",))
++
++
++@pytest.fixture
++def group(monkeypatch):
++    capturing = {"on": False}
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing["on"])
++    monkeypatch.setattr(ps, "is_hip", lambda: True)
++    g = object.__new__(ps.GroupCoordinator)
++    g.world_size = 8
++    g.device = torch.device("cpu")
++    g.ca_comm = _CA()
++    g.qr_comm = g.pymscclpp_comm = g.torch_symm_mem_comm = g.pynccl_comm = None
++    monkeypatch.setattr(ps.GroupCoordinator, "_deterministic_collectives_enabled", staticmethod(lambda: False))
++    return g, capturing
++
++
++def test_buffer_is_pool_base_view(group):
++    g, _ = group
++    t = g.ca_input_buffer((64, 128), torch.bfloat16)
++    assert t.shape == (64, 128) and t.dtype == torch.bfloat16 and t.is_contiguous()
++    assert t.data_ptr() == g.ca_comm._pool["input"].data_ptr
++    assert g._in_ca_pool(t)
++    assert not g._in_ca_pool(t[1:])  # any other address: not registered by address
++    assert not g._in_ca_pool(torch.empty(64, 128, dtype=torch.bfloat16))
++
++
++def test_buffer_refusals(group):
++    g, capturing = group
++    assert g.ca_input_buffer((1 << 16, 2), torch.bfloat16) is None  # larger than the pool
++    assert g.ca_input_buffer((3, 3), torch.bfloat16) is None  # 18 bytes: not a multiple of 16
++    assert g.ca_input_buffer((0, 128), torch.bfloat16) is None
++    capturing["on"] = True
++    assert g.ca_input_buffer((64, 128), torch.bfloat16) is None  # graph capture keeps its own buffer path
++    capturing["on"] = False
++    g.ca_comm._IS_CAPTURING = True  # inside the capture context (warmup) as well
++    assert g.ca_input_buffer((64, 128), torch.bfloat16) is None
++    g.ca_comm._IS_CAPTURING = False
++    g.ca_comm.disabled = True
++    assert g.ca_input_buffer((64, 128), torch.bfloat16) is None
++    g.ca_comm.disabled = False
++    g.world_size = 1
++    assert g.ca_input_buffer((64, 128), torch.bfloat16) is None
++
++
++def test_uncached_or_foreign_pool_keeps_copy_in(group, monkeypatch):
++    g, _ = group
++    g.ca_comm._pool["input"].uncached = True
++    assert g.ca_input_buffer((64, 128), torch.bfloat16) is None
++    g2 = object.__new__(ps.GroupCoordinator)
++    g2.world_size, g2.device = 8, torch.device("cpu")
++    g2.ca_comm = type("Other", (), {"disabled": False, "_IS_CAPTURING": False})()  # no aiter pool
++    assert g2.ca_input_buffer((64, 128), torch.bfloat16) is None
++
++
++def test_all_reduce_dispatch(group):
++    g, capturing = group
++    ca = g.ca_comm
++    t = g.ca_input_buffer((64, 128), torch.bfloat16)
++    g._all_reduce_out_place(t, "ca")
++    assert ca.calls[-1] == ("all_reduce", True, True, False)  # custom_all_reduce's own defaults otherwise
++    g._all_reduce_out_place(torch.ones(64, 128, dtype=torch.bfloat16), "ca")
++    assert ca.calls[-1] == ("custom_all_reduce",)
++    capturing["on"] = True
++    g._all_reduce_out_place(t, "ca")
++    assert ca.calls[-1] == ("custom_all_reduce",)
++
++
++def test_reduce_scatter_dispatch(group):
++    g, _ = group
++    ca = g.ca_comm
++    t = g.ca_input_buffer((64, 128), torch.bfloat16)
++    out = torch.empty(8, 128, dtype=torch.bfloat16)
++    assert g._maybe_aiter_reduce_scatter(out, t)
++    assert ca.calls[-1] == ("reduce_scatter", True)
++    assert g._maybe_aiter_reduce_scatter(out, torch.ones(64, 128, dtype=torch.bfloat16))
++    assert ca.calls[-1] == ("reduce_scatter", False)
++
++
++def test_all_gather_dispatch(group):
++    g, _ = group
++    ca = g.ca_comm
++    t = g.ca_input_buffer((8, 128), torch.bfloat16)
++    out = torch.empty(64, 128, dtype=torch.bfloat16)
++    g._all_gather_into_tensor(out, t)
++    assert ca.calls[-1] == ("all_gather_reg",)
++    g._all_gather_into_tensor(out, torch.ones(8, 128, dtype=torch.bfloat16))
++    assert ca.calls[-1] == ("all_gather_unreg",)
++    # the MoE pack (uint8 rows) reaches the gather as a bf16 view of the same pointer
++    pack = g.ca_input_buffer((8, 2240), torch.uint8)
++    g._all_gather_into_tensor(torch.empty(64, 1120, dtype=torch.bfloat16), pack.view(torch.bfloat16))
++    assert ca.calls[-1] == ("all_gather_reg",)
++
++
++gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++
++@gpu
++@pytest.mark.parametrize("rows", [5, 152, 403, 917])
++def test_triton_finalize_out_bitwise(rows):
++    from sglang.srt.rocm_muse_spark import muse_moe_triton as mmt
++    from sglang.srt.rocm_muse_spark import mxfp4_moe
++
++    dev = torch.device("cuda")
++    g = torch.Generator(device=dev).manual_seed(rows)
++    E, start = 32, 64
++    w13 = torch.randint(0, 256, (E, 8192, 2048), dtype=torch.uint8, device=dev, generator=g)
++    w2 = torch.randint(0, 256, (E, 4096, 2048), dtype=torch.uint8, device=dev, generator=g)
++    s13 = torch.randint(118, 125, (E, 8192, 128), dtype=torch.uint8, device=dev, generator=g)
++    s2 = torch.randint(118, 125, (E, 4096, 128), dtype=torch.uint8, device=dev, generator=g)
++    x = (torch.randn(rows, 4096, device=dev, generator=g) * 0.5).bfloat16()
++    _, ids = torch.topk(torch.rand(rows, 256, device=dev, generator=g), 8, dim=1)
++    ids = ids.int()
++    scores = torch.softmax(torch.randn(rows, 8, device=dev, generator=g), -1)
++    gamma = (torch.randn(4096, device=dev, generator=g) * 0.1).bfloat16()
++    kw = dict(post_norm_gain=1.0, has_norm=True, w13_scale=s13, w2_scale=s2)
++    if rows >= mxfp4_moe.A4W4_MIN_ROWS:  # the served native-A4 form (run_native_a4 without a pre-quantized input)
++        kw["quantize_a4"] = True
++    ref = mmt.muse_moe_triton(x, scores, ids, w13, w2, start, gamma, 1e-6, **kw)
++    big = torch.full((rows * 4096 + 4096,), float("nan"), dtype=torch.bfloat16, device=dev)
++    dst = big[4096:].view(rows, 4096)  # another address than the default allocation
++    got = mmt.muse_moe_triton(x, scores, ids, w13, w2, start, gamma, 1e-6, out=dst, **kw)
++    assert got.data_ptr() == dst.data_ptr()
++    assert torch.equal(got, ref)
++
++
++@gpu
++@pytest.mark.parametrize("rows", [152, 917])
++def test_flydsl_finalize_out_bitwise(rows):
++    from sglang.srt.rocm_muse_spark import mxfp4_moe
++
++    dev = torch.device("cuda")
++    g = torch.Generator(device=dev).manual_seed(rows)
++    nl, start = 32, 96
++    y = torch.randn(rows, 8, 4096, device=dev, generator=g).bfloat16()
++    ids = torch.randint(0, 256, (rows, 8), device=dev, generator=g, dtype=torch.int32)
++    scores = torch.softmax(torch.randn(rows, 8, device=dev, generator=g), -1)
++    gamma = (torch.randn(4096, device=dev, generator=g) * 0.1).bfloat16()
++    ref = mxfp4_moe._finalize_per_slot(y, gamma, scores, ids, start, nl, 1e-6, 1.0)
++    big = torch.full((rows * 4096 + 2048,), float("nan"), dtype=torch.bfloat16, device=dev)
++    dst = big[2048:].view(rows, 4096)
++    got = mxfp4_moe._finalize_per_slot(y, gamma, scores, ids, start, nl, 1e-6, 1.0, out=dst)
++    assert got.data_ptr() == dst.data_ptr()
++    assert torch.equal(got, ref)
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/kernels/ops/communication/test_crossrank_invariants.py b/test/registered/kernels/ops/communication/test_crossrank_invariants.py
+new file mode 100644
+index 00000000..39eeb9ee
+--- /dev/null
++++ b/test/registered/kernels/ops/communication/test_crossrank_invariants.py
+@@ -0,0 +1,81 @@
++"""Cross-rank shared-state invariants (research/crossrank-hazard-audit.md), checked on the source with the standard
++library on the source files (no GPU; under pytest, registered for upstream's AMD jit-kernel-unit stage).
++
++1. Pool halves: the pool-base producer path (GroupCoordinator.ca_input_buffer / _in_ca_pool) stays in the lower half of
++   the aiter registered input pool; moe_shard's row buffers live in the upper half. Both bounds read `pool.numel() // 2`.
++2. Invariant S (stream order): moe_shard's rank-local hand-off counters / XCD tile tags and the aiter Signal slots it
++   shares are reused call after call on the assumption that every moe_shard / aiter launch is ordered on ONE stream
++   (the forward stream). No module of the Muse MoE / moe_shard path may switch streams: no `with ...stream(...)`
++   block, no set_stream, no wait_stream (reading torch.cuda.current_stream() is fine)."""
++
++import ast
++import importlib.util
++import os
++import sys
++
++import pytest
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=10, stage="jit-kernel-unit", runner_config="amd")
++
++_SGLANG = os.path.dirname(importlib.util.find_spec("sglang").origin)  # the package dir, located without importing it
++_PS = os.path.join(_SGLANG, "srt", "distributed", "parallel_state.py")
++_STREAM_DIRS = [os.path.join(_SGLANG, "srt", "rocm_muse_spark"), os.path.join(_SGLANG, "kernels", "ops", "muse_spark")]
++
++
++def _func(tree, cls, name):
++    for node in ast.walk(tree):
++        if isinstance(node, ast.ClassDef) and node.name == cls:
++            for f in node.body:
++                if isinstance(f, ast.FunctionDef) and f.name == name:
++                    return f
++    raise AssertionError(f"{cls}.{name} not found")
++
++
++def _half_pool_bounds(fn):
++    """Comparisons in fn whose right side mentions pool.numel(): each must be `pool.numel() // 2`."""
++    found = []
++    for node in ast.walk(fn):
++        if isinstance(node, ast.Compare):
++            for comp in node.comparators:
++                src = ast.unparse(comp)
++                if "pool.numel()" in src:
++                    found.append(src.replace(" ", ""))
++    return found
++
++
++def test_pool_base_producer_stays_in_lower_half():
++    tree = ast.parse(open(_PS).read())
++    for name in ("ca_input_buffer", "_in_ca_pool"):
++        bounds = _half_pool_bounds(_func(tree, "GroupCoordinator", name))
++        assert bounds, f"{name}: no pool-size bound found"
++        assert all(b == "pool.numel()//2" for b in bounds), f"{name}: bound(s) {bounds} not the lower half"
++
++
++def _stream_switches(path):
++    tree = ast.parse(open(path).read())
++    bad = []
++    for node in ast.walk(tree):
++        if isinstance(node, (ast.With, ast.AsyncWith)):
++            for item in node.items:
++                if "stream" in ast.unparse(item.context_expr).lower():
++                    bad.append(f"{os.path.basename(path)}:{node.lineno} with {ast.unparse(item.context_expr)}")
++        if isinstance(node, ast.Call):
++            f = ast.unparse(node.func)
++            if f.endswith("set_stream") or f.endswith("wait_stream"):
++                bad.append(f"{os.path.basename(path)}:{node.lineno} {f}(...)")
++    return bad
++
++
++def test_muse_moe_path_never_switches_streams():
++    bad = []
++    for d in _STREAM_DIRS:
++        for fn in sorted(os.listdir(d)):
++            if fn.endswith(".py"):
++                bad += _stream_switches(os.path.join(d, fn))
++    assert not bad, "stream switch on the moe_shard / aiter path (invariant S): " + "; ".join(bad)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/kernels/ops/muse_spark/test_int_custom_allgather_multi_gpu.py b/test/registered/kernels/ops/muse_spark/test_int_custom_allgather_multi_gpu.py
+new file mode 100644
+index 00000000..e1e4f080
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_int_custom_allgather_multi_gpu.py
+@@ -0,0 +1,145 @@
++"""Integer all-gathers on the aiter custom all-gather (as BF16 words) vs RCCL, across ranks (ROCm).
++
++Run: torchrun --nproc-per-node <2|8> test_int_custom_allgather_multi_gpu.py   (pytest skips it outside torchrun)
++
++Per rank, for int64 / int32 payloads at the server's shapes (DFlash packed top-k keys and token ids, [rows, t] for
++rows 1..4096 incl. the 1024-row verify width) and around the custom all-gather's size limit:
++  E   eager: GroupCoordinator.all_gather == torch.distributed.all_gather_into_tensor (RCCL), bitwise;
++  W   pre-capture warmup inside graph_capture() (custom AR in capture mode, stream not capturing): the result must be
++      the real gather, never a zero fill (zero top-k keys decode to column 0x7FFFFFFF and fault the consumer: the
++      v4a c1 warmup memory fault);
++  G   captured graph, replayed with fresh inputs copied into the static buffer: == RCCL each replay;
++  L   payloads over max_size / (2 * world) take the RCCL path (should_custom_ag False) and still match.
++Exit status nonzero on any mismatch.
++"""
++
++import os
++import subprocess
++import sys
++
++import pytest
++import torch
++import torch.distributed as dist
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=240, suite="stage-c-test-large-8-gpu-amd-mi35x")
++
++
++def _payload(rows, t, dtype, rank, it, device):
++    g = torch.Generator(device=device).manual_seed(
++        1_000_003 * rows + 1009 * it + 17 * t + rank
++    )
++    hi = 2**62 if dtype == torch.int64 else 2**30
++    return torch.randint(-hi, hi, (rows, t), generator=g, device=device, dtype=dtype)
++
++
++def _rccl_gather(x, world):
++    out = torch.empty(
++        (world * x.shape[0],) + tuple(x.shape[1:]), dtype=x.dtype, device=x.device
++    )
++    dist.all_gather_into_tensor(out, x.contiguous())
++    # GroupCoordinator.all_gather(x, dim=-1) layout: concatenate the ranks along the last dim
++    return (
++        out.view(world, *x.shape)
++        .movedim(0, -2)
++        .reshape(*x.shape[:-1], world * x.shape[-1])
++    )
++
++
++def main():
++    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
++    torch.cuda.set_device(rank)
++    dev = torch.device("cuda", rank)
++    from sglang.srt.distributed import parallel_state as ps
++
++    ps.init_distributed_environment(
++        world_size=world, rank=rank, local_rank=rank, backend="nccl"
++    )
++    group = ps.init_model_parallel_group(
++        [list(range(world))], rank, "nccl", group_name="int_ag_test"
++    )
++    ca = group.ca_comm
++    assert group._has_aiter_custom_all_gather(), "aiter custom all-gather not available"
++    limit = ca.max_size / (2 * world)
++    bad = []
++    shapes = [(r, t) for r in (1, 2, 8, 64, 1024, 4096) for t in (8, 16)]
++    # around the size limit (bytes per rank): just under -> custom, just over -> RCCL
++    for dtype in (torch.int64, torch.int32):
++        esz = torch.empty((), dtype=dtype).element_size()
++        lim_rows = int(limit // (16 * esz))
++        cases = shapes + [(lim_rows, 16), (lim_rows + 1, 16)]
++        for rows, t in cases:
++            x = _payload(rows, t, dtype, rank, 0, dev)
++            custom = ca.should_custom_ag(x.view(torch.bfloat16))
++            tag = f"{dtype} [{rows},{t}] {'custom' if custom else 'rccl'}"
++            # E
++            if not torch.equal(group.all_gather(x, dim=-1), _rccl_gather(x, world)):
++                bad.append("E " + tag)
++            # W + G
++            static = x.clone()
++            # References come from torch.distributed OUTSIDE graph_capture(): a ProcessGroupNCCL op on the
++            # capture stream leaves an event there that its watchdog later queries mid-capture (hipErrorCapturedEvent).
++            ref_static = _rccl_gather(static, world)
++            graph = torch.cuda.CUDAGraph()
++            with group.graph_capture() as ctx:
++                warm = group.all_gather(
++                    static, dim=-1
++                )  # the decode runner's warmup forward
++                with torch.cuda.graph(graph, stream=ctx.stream):
++                    captured = group.all_gather(static, dim=-1)
++            torch.cuda.synchronize()
++            if not torch.equal(warm, ref_static):
++                bad.append("W " + tag + (" (all zeros)" if not warm.any() else ""))
++            for it in range(1, 4):
++                fresh = _payload(rows, t, dtype, rank, it, dev)
++                static.copy_(fresh)
++                graph.replay()
++                torch.cuda.synchronize()
++                if not torch.equal(captured, _rccl_gather(fresh, world)):
++                    bad.append(f"G{it} " + tag)
++            if (rows, t) == (lim_rows + 1, 16) and custom:
++                bad.append(
++                    "L " + tag + " still on the custom all-gather above the limit"
++                )
++            if rank == 0:
++                print(
++                    f"{tag}: ok" if not any(tag in b for b in bad) else f"{tag}: FAIL",
++                    flush=True,
++                )
++    flag = torch.tensor([len(bad)], device=dev)
++    dist.all_reduce(flag)
++    if rank == 0:
++        print(
++            f"max_size {ca.max_size} limit/rank {limit:.0f} B; failures (all ranks): {int(flag.item())}",
++            flush=True,
++        )
++    if bad:
++        print(f"rank {rank} failures: {bad}", flush=True)
++    dist.barrier()
++    return int(flag.item())
++
++
++@pytest.mark.skipif("RANK" not in os.environ, reason="torchrun worker entry")
++def test_int_custom_allgather_multi_gpu():
++    assert main() == 0
++
++
++@pytest.mark.parametrize("nproc", [2, 8])
++def test_int_custom_allgather_torchrun(nproc):
++    """Launch this file under torch.distributed.run (each rank runs main(); exit status = mismatches)."""
++    if "RANK" in os.environ:
++        pytest.skip("already a torchrun worker")
++    if torch.cuda.device_count() < nproc:
++        pytest.skip(f"needs {nproc} GPUs")
++    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={nproc}", __file__]
++    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
++    print(r.stdout[-6000:])
++    assert r.returncode == 0, r.stdout[-6000:]
++
++
++if __name__ == "__main__":
++    if "RANK" in os.environ:  # a torchrun worker (launched by the test above, or by hand)
++        sys.exit(1 if main() else 0)
++    else:
++        sys.exit(pytest.main([__file__, "-v", "-s"]))

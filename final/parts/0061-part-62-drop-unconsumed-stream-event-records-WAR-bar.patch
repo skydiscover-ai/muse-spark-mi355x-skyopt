@@ -1,0 +1,118 @@
+From 50210acc3c47e7851d6ac7ce0f0fb3f9c0e52d16 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:54 +0000
+Subject: [PATCH 061/103] part 62: drop unconsumed stream-event records (WAR
+ barrier already off on ROCm)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/srt/managers/overlap_utils.py             | 16 +++++++++++++---
+ sglang/srt/managers/scheduler.py                 |  3 ++-
+ .../runner/decode_cuda_graph_runner.py           |  8 +++++++-
+ .../runner_utils/shared_read_event.py            |  5 +++++
+ 4 files changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/sglang/srt/managers/overlap_utils.py b/sglang/srt/managers/overlap_utils.py
+index 41d97577..213d613e 100644
+--- a/sglang/srt/managers/overlap_utils.py
++++ b/sglang/srt/managers/overlap_utils.py
+@@ -10,6 +10,7 @@ from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
+ from sglang.srt.environ import envs
+ from sglang.srt.runtime_context import (
+     get_exec,
++    get_schedule,
+     get_spec,
+ )
+ from sglang.srt.utils import is_cuda, is_hip, is_npu
+@@ -317,6 +318,14 @@ class FutureMap:
+         self.accept_lens_buf: Optional[torch.Tensor] = None
+ 
+         self.publish_ready = None  # lazy device.Event(); only spec_v2 needs it
++        # Its readers are the host seq-lens resolve, the confidence relay and the mixed
++        # decode tails; the HIP GPU-only resolve is fenced by stream order instead.
++        self._record_publish = not (
++            _is_hip
++            and not needs_cpu_seq_lens
++            and not needs_confidence_relay
++            and not get_schedule().enable_mixed_chunk
++        )
+         # Debug consume-once state: armed by a recording publish, consumed by
+         # resolve; arm/consume strictly alternate across all batch interleavings.
+         self._publish_fresh = False
+@@ -618,9 +627,10 @@ class FutureMap:
+             self.confidence_relay.scatter(indices, confidence)
+         # Only spec_v2 needs the event; it gates the seq_lens D2H on the private stream.
+         if self.spec_algo.is_some():
+-            if self.publish_ready is None:
+-                self.publish_ready = torch.get_device_module(self.device).Event()
+-            self.publish_ready.record()
++            if self._record_publish:
++                if self.publish_ready is None:
++                    self.publish_ready = torch.get_device_module(self.device).Event()
++                self.publish_ready.record()
+             self._publish_fresh = True
+         if publish_confidence:
+             self.confidence_relay.issue_ring_copy(
+diff --git a/sglang/srt/managers/scheduler.py b/sglang/srt/managers/scheduler.py
+index c5824e0e..02c9f216 100644
+--- a/sglang/srt/managers/scheduler.py
++++ b/sglang/srt/managers/scheduler.py
+@@ -301,6 +301,7 @@ from sglang.srt.mem_cache.common import (
+ from sglang.srt.mem_cache.events import KvEventLoraNames
+ from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+ from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
++from sglang.srt.model_executor.runner_utils.shared_read_event import war_barrier_enabled
+ from sglang.srt.model_loader.utils import get_resolved_model_impl
+ from sglang.srt.multiplex.multiplexing_mixin import SchedulerMultiplexMixin
+ from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+@@ -1946,7 +1947,7 @@ class Scheduler(
+                 )
+         # The global WAR barrier fences the scheduler's next shared-buffer write
+         # on the previous forward's read of the unified memory pool.
+-        self._war_barrier_enabled = is_cuda() or envs.SGLANG_ENABLE_WAR_BARRIER.get()
++        self._war_barrier_enabled = war_barrier_enabled()
+         with self.device_module.StreamContext(self.schedule_stream):
+             self.metrics_reporter.start_scheduler_time_accounting()
+             dispatch_event_loop(self)
+diff --git a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index d8761f58..63660169 100644
+--- a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -103,7 +103,10 @@ from sglang.srt.model_executor.runner_utils.deepep_adapter import (
+ from sglang.srt.model_executor.runner_utils.pool import (
+     get_or_create_global_graph_capture_stream,
+ )
+-from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
++from sglang.srt.model_executor.runner_utils.shared_read_event import (
++    make_external_event,
++    war_barrier_enabled,
++)
+ from sglang.srt.multiplex.pdmux_context import get_current_stream_idx, get_stream_groups
+ from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+ from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout
+@@ -553,6 +556,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+     def _publish_read_done(self, in_graph: bool):
+         """Hand the scheduler's WAR barrier the event marking this phase's
+         shared-buffer reads as done."""
++        if not war_barrier_enabled():
++            # No barrier waits on it, and each record costs the forward stream.
++            return
+         if in_graph:
+             # Reads end at the in-graph marker: wire it through, don't re-record.
+             self.model_runner.shared_read_done_event = self.in_graph_metadata_prep_done
+diff --git a/sglang/srt/model_executor/runner_utils/shared_read_event.py b/sglang/srt/model_executor/runner_utils/shared_read_event.py
+index 8bb7c7c9..01a4d506 100644
+--- a/sglang/srt/model_executor/runner_utils/shared_read_event.py
++++ b/sglang/srt/model_executor/runner_utils/shared_read_event.py
+@@ -13,6 +13,11 @@ from sglang.srt.utils import is_cuda
+ logger = logging.getLogger(__name__)
+ 
+ 
++def war_barrier_enabled() -> bool:
++    """Whether the scheduler fences its next shared-buffer write on a forward's read-done event."""
++    return is_cuda() or envs.SGLANG_ENABLE_WAR_BARRIER.get()
++
++
+ def make_external_event(device_module) -> Optional[torch.cuda.Event]:
+     """Create a persistent external event, e.g., for CUDA graph capture."""
+     if not is_cuda():

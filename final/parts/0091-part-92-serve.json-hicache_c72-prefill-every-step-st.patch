@@ -1,0 +1,29 @@
+From c3dc1451d508b432508cdf24b503ded4ecf9d2eb Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:36 +0000
+Subject: [PATCH 091/103] part 92: serve.json hicache_c72: prefill every
+ step, stream-interval 40 with incremental streaming output
+
+Settings only (serve.json cell), exactly as measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index de584603..6fb08e38 100644
+--- a/serve.json
++++ b/serve.json
+@@ -200,8 +200,9 @@
+       "hicache-write-policy": "write_back",
+       "max-running-requests": "36",
+       "cuda-graph-max-bs-decode": "36",
+-      "stream-interval": "20",
+-      "prefill-decode-interval": "0"
++      "stream-interval": "40",
++      "prefill-decode-interval": "0",
++      "incremental-streaming-output": true
+     },
+     "env": {}
+   },

@@ -1,0 +1,139 @@
+From 1c05991dba2e0dee449a480a8effbcff9482b353 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:53 +0000
+Subject: [PATCH 056/103] part 57: packed DFlash aux-hidden captures
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/kernels/ops/speculative/dflash.py | 51 ++++++++++++++++++++++++
+ sglang/srt/layers/aux_hidden_states.py   | 22 ++++++++--
+ sglang/srt/rocm_muse_spark/model.py      | 10 ++++-
+ 3 files changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/sglang/kernels/ops/speculative/dflash.py b/sglang/kernels/ops/speculative/dflash.py
+index ee634afd..50f9c0ff 100644
+--- a/sglang/kernels/ops/speculative/dflash.py
++++ b/sglang/kernels/ops/speculative/dflash.py
+@@ -523,3 +523,54 @@ def merge_candidates(keys: torch.Tensor, k: int, multiplier: float, softcap):
+     if softcap is not None:
+         vals.div_(softcap).tanh_().mul_(softcap)
+     return ids, vals
++
++
++@triton.jit
++def _pack_captures_kernel(S0, S1, S2, S3, S4, DST, n_cols, dst_stride, col0, BLOCK: tl.constexpr):
++    row = tl.program_id(0)
++    cap = tl.program_id(1)
++    cols = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
++    mask = cols < n_cols
++    src = S0
++    if cap == 1:
++        src = S1
++    if cap == 2:
++        src = S2
++    if cap == 3:
++        src = S3
++    if cap == 4:
++        src = S4
++    x = tl.load(src + row.to(tl.int64) * n_cols + cols, mask=mask)
++    tl.store(
++        DST + row.to(tl.int64) * dst_stride + col0 + cap * n_cols + cols,
++        x.to(DST.dtype.element_ty),
++        mask=mask,
++    )
++
++
++def pack_captures(captures, dst: torch.Tensor, col0: int) -> bool:
++    """Write up to 5 contiguous [rows, F] captures side by side into ``dst[:, col0 : col0 + n * F]`` with one launch,
++    each cast as ``copy_`` casts it (fp32 -> bf16 round-to-nearest-even). False (nothing written) where it does not
++    apply."""
++    n = len(captures)
++    first = captures[0]
++    if not (
++        1 <= n <= 5
++        and first.is_cuda
++        and first.dim() == 2
++        and dst.dim() == 2
++        and dst.stride(1) == 1
++        and first.dtype == torch.float32
++        and dst.dtype == torch.bfloat16
++        and all(c.shape == first.shape and c.dtype == first.dtype and c.is_contiguous() for c in captures)
++    ):
++        return False
++    rows, cols = first.shape
++    if rows == 0:
++        return True
++    srcs = list(captures) + [first] * (5 - n)
++    block = 2048
++    _pack_captures_kernel[(rows, n, triton.cdiv(cols, block))](
++        *srcs, dst, cols, dst.stride(0), col0, BLOCK=block, num_warps=4
++    )
++    return True
+diff --git a/sglang/srt/layers/aux_hidden_states.py b/sglang/srt/layers/aux_hidden_states.py
+index 690d743f..5e438856 100644
+--- a/sglang/srt/layers/aux_hidden_states.py
++++ b/sglang/srt/layers/aux_hidden_states.py
+@@ -63,6 +63,25 @@ class AuxHiddenStatePacker:
+         )
+ 
+     def append(self, hidden: torch.Tensor) -> None:
++        self._ensure_buffer(hidden)
++        start = self._idx * self._feature_size
++        self._buffer[..., start : start + self._feature_size].copy_(hidden)
++        self._idx += 1
++
++    def extend(self, hiddens: List[torch.Tensor]) -> None:
++        """``append`` each capture, packed with one launch where the shapes allow it (the same bytes)."""
++        if not hiddens:
++            return
++        from sglang.kernels.ops.speculative.dflash import pack_captures
++
++        self._ensure_buffer(hiddens[0])
++        if self._buffer.dim() == 2 and pack_captures(hiddens, self._buffer, self._idx * self._feature_size):
++            self._idx += len(hiddens)
++            return
++        for hidden in hiddens:
++            self.append(hidden)
++
++    def _ensure_buffer(self, hidden: torch.Tensor) -> None:
+         feature_size = int(hidden.shape[-1])
+         if self._feature_size is None:
+             self._feature_size = feature_size
+@@ -75,9 +94,6 @@ class AuxHiddenStatePacker:
+                     f"aux hidden output buffer is {tuple(self._buffer.shape)} "
+                     f"{self._buffer.dtype}, captures need {shape} {dtype}"
+                 )
+-        start = self._idx * self._feature_size
+-        self._buffer[..., start : start + self._feature_size].copy_(hidden)
+-        self._idx += 1
+ 
+     def capture(self, hidden: torch.Tensor, *, owned: bool = False) -> None:
+         """Write directly to the final packed buffer, without an intermediate copy."""
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index 091750d7..b68b5697 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -2107,6 +2107,9 @@ class MuseSpark1xModel(nn.Module):
+             final_pre_norm_dtype = torch.bfloat16
+             attn_input = self.layers[0].self_attn_input_norm(stream)
+             last = len(self.layers) - 1
++            # Verify rows: every layer writes a fresh stream tensor and none is written again, so the captures are
++            # packed together after the last layer (one launch instead of one copy each).
++            deferred = [] if forward_batch.forward_mode.is_target_verify() and sp is None else None
+             for i, layer in enumerate(self.layers):
+                 stream, attn_input = layer(
+                     positions,
+@@ -2118,7 +2121,12 @@ class MuseSpark1xModel(nn.Module):
+                     sp=sp,
+                 )
+                 if i in self.layers_to_capture:
+-                    aux_hidden_states.append(stream)
++                    if deferred is None:
++                        aux_hidden_states.append(stream)
++                    else:
++                        deferred.append(stream)
++            if deferred:
++                aux_hidden_states.extend(deferred)
+             # == self.norm(norm_input).to(bf16) from the last boundary
+             hidden_states = attn_input
+             if self.layers_to_capture:

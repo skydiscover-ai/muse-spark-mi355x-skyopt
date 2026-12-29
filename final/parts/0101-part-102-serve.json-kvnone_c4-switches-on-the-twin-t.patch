@@ -1,0 +1,45 @@
+From a43914422d06a6f7ba440ecbc0456a74c0720ff3 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:38 +0000
+Subject: [PATCH 101/103] part 102: serve.json kvnone_c4 switches on the
+ twin, the replicated embedding and the drained-wait skip, and drops
+ HSA_ALLOCATE_QUEUE_DEV_MEM
+
+Settings only (serve.json cell), exactly as measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 14 ++++++++------
+ 1 file changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index 5f5ccdd8..0ff697f8 100644
+--- a/serve.json
++++ b/serve.json
+@@ -54,18 +54,20 @@
+   },
+   "kvnone_c4": {
+     "args": {
+-      "max-running-requests": "2",
+       "cuda-graph-max-bs-decode": "2",
++      "incremental-streaming-output": true,
++      "max-running-requests": "2",
+       "prefill-decode-interval": "128",
+-      "swa-full-tokens-ratio": "0.3",
+       "schedule-policy": "shortest-prefill-first",
+-      "stream-interval": "40",
+       "spec-collective-swap": true,
+-      "incremental-streaming-output": true
++      "stream-interval": "40",
++      "swa-full-tokens-ratio": "0.3"
+     },
+     "env": {
+-      "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000",
+-      "HSA_ALLOCATE_QUEUE_DEV_MEM": "1"
++      "SGLANG_MUSE_A16W16_TWIN": "1",
++      "SGLANG_MUSE_REPLICATED_EMBED": "1",
++      "SGLANG_MUSE_SKIP_DRAINED_SCHED_WAIT": "1",
++      "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
+     }
+   },
+   "kvnone_c8": {

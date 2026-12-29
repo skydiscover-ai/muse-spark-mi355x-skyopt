@@ -1,0 +1,24 @@
+From 7567eeac2371fc29ff9c11a88fa07d6384b5654c Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:55 +0000
+Subject: [PATCH 069/103] part 70: serve.json kvnone_c8
+ prefill-decode-interval 128 -> 64
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/serve.json b/serve.json
+index 25c69c36..0395c8c4 100644
+--- a/serve.json
++++ b/serve.json
+@@ -72,7 +72,7 @@
+       "cuda-graph-max-bs-decode": "2",
+       "stream-interval": "20",
+       "spec-collective-swap": true,
+-      "prefill-decode-interval": "128"
++      "prefill-decode-interval": "64"
+     },
+     "env": {}
+   },

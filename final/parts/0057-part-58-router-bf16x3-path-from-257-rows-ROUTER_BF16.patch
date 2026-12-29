@@ -1,0 +1,40 @@
+From 8fb7a03e63df279e48d0603cf6d1939282f70515 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:53 +0000
+Subject: [PATCH 057/103] part 58: router bf16x3 path from 257 rows
+ (ROUTER_BF16X3_MIN_M 1024 -> 257)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/kernels/ops/gemm/router_gemm_bf16x3.py | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/sglang/kernels/ops/gemm/router_gemm_bf16x3.py b/sglang/kernels/ops/gemm/router_gemm_bf16x3.py
+index ba2eaeaa..8c8d8e25 100644
+--- a/sglang/kernels/ops/gemm/router_gemm_bf16x3.py
++++ b/sglang/kernels/ops/gemm/router_gemm_bf16x3.py
+@@ -6,8 +6,8 @@ values away from the denormal range, since 3 x 8 mantissa bits cover fp32's 24)
+ three bf16 x bf16 dots accumulate in fp32 at MFMA BF16 rate. bf16 products are exact in
+ fp32, so only the K summation order differs from the FP32 GEMM, as with the tuned path.
+ 
+-Sized for the SP-shard prefill widths (M 433..16384; the tuned table and the GEMV cover
+-the smaller widths). Returns None on unsupported inputs so the caller keeps its path.
++Sized for the prefill / extend widths from 257 rows (the tuned table and the GEMV cover the smaller widths).
++Returns None on unsupported inputs so the caller keeps its path.
+ """
+ 
+ from __future__ import annotations
+@@ -18,9 +18,10 @@ import triton.language as tl
+ 
+ from sglang.kernels.triton_fast_launch import fast_launch
+ 
+-# The verify widths the tuned table misses (416..512) regress on this kernel
+-# (x0.73-0.76 vs hipBLASLt xf32); only the SP-shard prefill widths win (x1.4).
+-ROUTER_BF16X3_MIN_M = 1024
++# From 257 rows every width the tuned table misses runs here. MI355X, cold-X graph replay, vs the eager
++# hidden.float() + hipBLASLt xf32 GEMM it replaces: 22.1 / 23.3 vs 31.6 / 34.5 us at 512 / 768 rows, with
++# 5x lower max error vs an fp64 reference and the same top-8.
++ROUTER_BF16X3_MIN_M = 257
+ 
+ 
+ @fast_launch

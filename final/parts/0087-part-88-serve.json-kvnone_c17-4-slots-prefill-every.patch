@@ -1,0 +1,28 @@
+From 77a6c058cfeac290f0f687bd822356603790c458 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:36 +0000
+Subject: [PATCH 087/103] part 88: serve.json kvnone_c17: 4 slots, prefill
+ every 128, stream-interval 40 with incremental streaming output
+
+Settings only (serve.json cell), exactly as measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index ac7e92b7..538d9924 100644
+--- a/serve.json
++++ b/serve.json
+@@ -279,8 +279,8 @@
+   },
+   "kvnone_c17": {
+     "args": {
+-      "max-running-requests": "5",
+-      "cuda-graph-max-bs-decode": "5",
++      "max-running-requests": "4",
++      "cuda-graph-max-bs-decode": "4",
+       "prefill-decode-interval": "128",
+       "swa-full-tokens-ratio": "0.4",
+       "schedule-policy": "shortest-prefill-first",

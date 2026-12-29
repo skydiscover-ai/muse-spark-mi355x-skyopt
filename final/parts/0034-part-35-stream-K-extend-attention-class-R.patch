@@ -1,0 +1,940 @@
+From 0352f0d8635297c8860d52677aa480bce6ab70b3 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:24 +0000
+Subject: [PATCH 034/103] part 35: stream-K extend attention (class R)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../csrc/muse_spark/extend_attention_sk.cuh   | 759 ++++++++++++++++++
+ .../ops/muse_spark/extend_attention.py        |  95 ++-
+ sglang/srt/layers/attention/aiter_backend.py  |   4 +
+ 3 files changed, 849 insertions(+), 9 deletions(-)
+ create mode 100644 sglang/kernels/jit/csrc/muse_spark/extend_attention_sk.cuh
+
+diff --git a/sglang/kernels/jit/csrc/muse_spark/extend_attention_sk.cuh b/sglang/kernels/jit/csrc/muse_spark/extend_attention_sk.cuh
+new file mode 100644
+index 00000000..3916c463
+--- /dev/null
++++ b/sglang/kernels/jit/csrc/muse_spark/extend_attention_sk.cuh
+@@ -0,0 +1,759 @@
++// Muse Spark full-layer extend (prefill) attention for gfx950, stream-K variant of extend_attention.cuh for batches
++// that do not fill whole CU rounds. FP8 end to end like the aiter unified-attention
++// call it replaces: FP8 Q (per-tensor scale), FP8 K/V in 16-token pages [page][16 tokens][2 heads][64], S = Q K^T
++// on FP8 MFMAs with fp32 accumulation, online softmax with a running max, P = exp2(S * c - m) cast to FP8 e4m3
++// for the PV MFMA, fp32 denominator of the unrounded P, output scaled by v_descale / L and stored as BF16.
++//
++// Work: a query block is 32 tokens of one request with both KV heads (16 Q heads, GQA 8); it sees ceil(keys / 64)
++// key tiles (causal). Three kernels: plan_kernel lists the blocks and a running tile prefix; extend_kernel runs one
++// 8-wave workgroup per CU, each taking an equal contiguous share of all (block, tile) work of the batch, so ragged
++// batches and short extends over long contexts keep every CU busy; merge_kernel combines the fp32 (m, l, acc)
++// partials of blocks split across shares (the seed's split-KV reduce numerics).
++// Inside a share, wave w serves KV head h = w / 4, Q heads 8h + 4(w % 2) .. + 3 and tokens 16nb + 8((w / 2) % 2)
++// .. + 7 for nb = 0, 1: two N blocks of 32 rows of the full-rate 32x32x64 FP8 MFMA sharing each tile's K and V^T
++// fragments. S^T = K Q^T (keys x rows; K straight from LDS) and O^T += V^T P^T (P^T straight from the S^T
++// accumulators, V^T from transposed LDS reads). K/V tiles (64 keys) stream into an 8-deep LDS ring with
++// global_load_lds, issued four tiles at a time, one barrier per group of four.
++
++#pragma once
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/utils.cuh>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++#include <tvm/ffi/optional.h>
++
++#include <cstdint>
++
++namespace sglang {
++
++namespace muse_spark {
++
++namespace extend {
++
++typedef __attribute__((ext_vector_type(16))) float f32x16;
++typedef __attribute__((ext_vector_type(2))) float f32x2;
++typedef __attribute__((ext_vector_type(4))) float f32x4;
++typedef __attribute__((ext_vector_type(2))) int i32x2;
++typedef __attribute__((ext_vector_type(4))) int i32x4;
++typedef __attribute__((ext_vector_type(8))) int i32x8;
++
++struct Params {
++  const uint8_t* q;  // FP8 e4m3
++  const uint8_t* k;
++  const uint8_t* v;
++  const int32_t* table;
++  const int64_t* seqlens;  // KV length per request (new tokens included)
++  const int32_t* cu_q;     // [num_seqs + 1] query start per request
++  __bf16* out;
++  const float* q_descale;
++  const float* k_descale;
++  const float* v_descale;
++  int64_t q_stride0;  // elements
++  int64_t q_stride1;
++  int64_t o_stride0;
++  int64_t o_stride1;
++  int64_t page_stride;  // bytes
++  int32_t table_stride;
++  int32_t num_seqs;
++  int32_t max_blocks;      // upper bound on the query blocks: num_tokens / kBlockQ + num_seqs
++  int32_t num_workgroups;  // of the attention kernel, a multiple of 8
++  float scale;             // softmax scale * log2(e)
++  int32_t* plan;           // the work list: see PlanLayout
++
++  float* partials;  // [num_workgroups][2][kPieceFloats]: (m, l, acc) of blocks split across workgroups
++};
++
++constexpr int kThreads = 512;
++#ifndef MUSE_EXTEND_NB
++#define MUSE_EXTEND_NB 2
++#endif
++constexpr int kNb = MUSE_EXTEND_NB;  // 32-row N blocks per wave (tokens 16 apart), sharing the K / V^T fragments
++constexpr int kBlockQ = 16 * kNb;    // query tokens per workgroup
++constexpr int kTile = 64;            // keys per tile: 4 pages
++constexpr int kTileBytes = 8192;     // K (or V) of one tile, both heads
++#ifndef MUSE_EXTEND_RING
++#define MUSE_EXTEND_RING 8
++#endif
++constexpr int kRing = MUSE_EXTEND_RING;  // LDS tile buffers (16 KB each): two groups of four
++// one partial (split block): per wave, acc [kNb][2 d-blocks][4][64 lanes][4] then m, l [kNb][64 lanes]
++constexpr int kWaveFloats = kNb * 2 * 16 * 64 + 2 * kNb * 64;
++constexpr int kPieceFloats = 8 * kWaveFloats;
++
++// Work list in the int32 plan workspace: [0] blocks, [1] tiles W; the tile prefix per block (max_blocks + 1);
++// per block {request, block within the request, first query row, new tokens, KV length} padded to 8 (one scalar
++// load); the first block of every share (num_workgroups); every request's first block (num_seqs).
++struct PlanLayout {
++  int32_t* prefix;
++  int32_t* info;
++  int32_t* share_first;
++  int32_t* request_first;
++};
++constexpr int kInfo = 8;
++
++__host__ __device__ __forceinline__ int64_t plan_ints(int64_t max_blocks, int64_t workgroups, int64_t num_seqs) {
++  return 8 + (max_blocks + 1 + 7) / 8 * 8 + kInfo * max_blocks + workgroups + num_seqs;
++}
++
++__device__ __forceinline__ PlanLayout plan_layout(const Params& p) {
++  PlanLayout l;
++  l.prefix = p.plan + 8;
++  l.info = l.prefix + (p.max_blocks + 1 + 7) / 8 * 8;
++  l.share_first = l.info + kInfo * p.max_blocks;
++  l.request_first = l.share_first + p.num_workgroups;
++  return l;
++}
++
++__device__ __forceinline__ auto lds(const void* p) {
++  return (__attribute__((address_space(3))) void*)(p);
++}
++
++// XOR swizzle of the 16-byte chunks of key row `row` in a [64][128 B] tile. Rows 2i and 2i + 1 sit 32 banks apart
++// and share the XOR value f(i), i = (row / 2) % 8 with bits 0 and 1 swapped, so that
++//  - the 16 rows of a K read (ds_read_b128, 16 lanes = 16 rows, one chunk) cover all 64 banks, and
++//  - the 8 rows of a transposed V read (rows {0,1,2,3,8,9,10,11} + 4h2 of a 16-row group) get XOR values of one
++//    parity: the lane group reading the neighbouring 16-byte chunk (chunk ^ 1) of the same rows lands on the other
++//    banks.
++// Bit 4 of the row flips chunk bit 2; bit 5 flips chunk bit 1 so rows 32 apart do not share banks (no
++// ds_read2st64 fusion of reads 4 KB apart).
++__device__ __forceinline__ int swizzle(int row) {
++  const int i = (row >> 1) & 7;
++  return ((i & 4) | ((i & 1) << 1) | ((i >> 1) & 1)) ^ (((row >> 4) & 1) << 2) ^ (((row >> 5) & 1) << 1);
++}
++
++__device__ __forceinline__ int slot(int row, int chunk) {
++  return row * 128 + ((chunk ^ swizzle(row)) << 4);
++}
++
++// max / sum of lane l and lane l ^ 32 (the two halves of one 32x32 accumulator column)
++__device__ __forceinline__ float half_max(float x) {
++  auto a = __builtin_amdgcn_permlane32_swap(__float_as_uint(x), __float_as_uint(x), false, false);
++  return fmaxf(__uint_as_float(a[0]), __uint_as_float(a[1]));
++}
++
++__device__ __forceinline__ float half_sum(float x) {
++  auto a = __builtin_amdgcn_permlane32_swap(__float_as_uint(x), __float_as_uint(x), false, false);
++  return __uint_as_float(a[0]) + __uint_as_float(a[1]);
++}
++
++// D = A B + C on the 32x32x64 FP8 (e4m3 x e4m3) MFMA with unit block scales. Operand lane l: row/column l % 32,
++// reduction indices 32(l / 32) .. + 31 (one byte each). Accumulator lane l: column l % 32, rows
++// 8(i / 4) + 4(l / 32) + i % 4 for i = 0 .. 15.
++__device__ __forceinline__ f32x16 mfma32(i32x8 a, i32x8 b, f32x16 c) {
++  return __builtin_amdgcn_mfma_scale_f32_32x32x64_f8f6f4(a, b, c, 0, 0, 0, 127, 0, 127);
++}
++
++// Wait until at most N of this wave's DMAs are in flight, then barrier; the page ids at e[0..3] (the next group's
++// copies) are fetched under the same wait, so their scalar load latency hides behind it.
++template <int N>
++__device__ __forceinline__ void wait_and_barrier4(const int32_t* const (&e)[4], int (&pg)[4]) {
++  asm volatile(
++      "s_load_dword %0, %4, 0x0\n\ts_load_dword %1, %5, 0x0\n\ts_load_dword %2, %6, 0x0\n\t"
++      "s_load_dword %3, %7, 0x0\n\ts_waitcnt vmcnt(%8) lgkmcnt(0)\n\ts_barrier"
++      : "=&s"(pg[0]), "=&s"(pg[1]), "=&s"(pg[2]), "=&s"(pg[3])
++      : "s"(e[0]), "s"(e[1]), "s"(e[2]), "s"(e[3]), "n"(N)
++      : "memory");
++}
++
++// The page ids at e[0..3], fetched together (one scalar-load latency).
++__device__ __forceinline__ void load_pages4(const int32_t* const (&e)[4], int (&pg)[4]) {
++  asm volatile(
++      "s_load_dword %0, %4, 0x0\n\ts_load_dword %1, %5, 0x0\n\ts_load_dword %2, %6, 0x0\n\t"
++      "s_load_dword %3, %7, 0x0\n\ts_waitcnt lgkmcnt(0)"
++      : "=&s"(pg[0]), "=&s"(pg[1]), "=&s"(pg[2]), "=&s"(pg[3])
++      : "s"(e[0]), "s"(e[1]), "s"(e[2]), "s"(e[3])
++      : "memory");
++}
++
++// K and V of one tile into an LDS buffer: wave w copies key rows 8w .. 8w + 7 (half of page w / 2)
++__device__ __forceinline__ const int32_t* page_entry(const int32_t* table_row, int tile, int last_page, int wave) {
++  return table_row + min(tile * 4 + (wave >> 1), last_page);
++}
++
++__device__ __forceinline__ void issue_tile(const Params& p, int64_t page, uint8_t* buf, int wave, int lane) {
++  const int q = wave * 64 + lane;
++  const int row = q >> 3;
++  const int chunk = (q & 7) ^ swizzle(row);
++  const int64_t src = page * p.page_stride + (row & 15) * 128 + chunk * 16;
++  uint8_t* dst = buf + wave * 64 * 16;
++  // Issued in asm: the compiler cannot tell which ring buffer a DMA targets and would drain every load before the
++  // next LDS read; the loop's explicit vmcnt waits order the buffers instead.
++  const uint32_t lds_k = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds(dst)));
++  asm volatile("s_nop 0\n\tglobal_load_lds_dwordx4 %0, off" ::"v"(p.k + src), "{m0}"(lds_k) : "memory");
++  asm volatile("s_nop 0\n\tglobal_load_lds_dwordx4 %0, off" ::"v"(p.v + src), "{m0}"(lds_k + kTileBytes) : "memory");
++}
++
++// The key that byte e of lane half h2 stands for in the PV reduction of one tile: the S^T accumulators of key block
++// kb = e / 16 give that lane keys 32kb + 8(i / 4) + 4h2 + i % 4 at i = e % 16.
++__device__ __forceinline__ int pv_key(int h2, int e) {
++  return 32 * (e >> 4) + 8 * ((e & 15) >> 2) + 4 * h2 + (e & 3);
++}
++
++// K fragments of a landed tile: key block kb of 32 is K row 32kb + l % 32, dims 32h2 .. + 31
++__device__ __forceinline__ void load_k(const uint8_t* tile_buf, const int (&k_off)[2][2], i32x8 (&kf)[2]) {
++#pragma unroll
++  for (int kb = 0; kb < 2; ++kb) {
++    const i32x4 k0 = *reinterpret_cast<const i32x4*>(tile_buf + k_off[kb][0]);
++    const i32x4 k1 = *reinterpret_cast<const i32x4*>(tile_buf + k_off[kb][1]);
++    kf[kb] = i32x8{k0[0], k0[1], k0[2], k0[3], k1[0], k1[1], k1[2], k1[3]};
++  }
++}
++
++// V^T fragments of a landed tile: byte 8c + t of d-block db is V[pv_key(h2, 8c + t)][32db + l % 32]
++__device__ __forceinline__ void load_vt(const uint8_t* tile_buf, const int (&v_off)[2][4], i32x8 (&vt)[2]) {
++#pragma unroll
++  for (int db = 0; db < 2; ++db)
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++      const i32x2 raw =
++          __builtin_amdgcn_ds_read_tr8_b64_v2i32((__attribute__((address_space(3))) i32x2*)(tile_buf + v_off[db][c]));
++      vt[db][2 * c] = raw[0];
++      vt[db][2 * c + 1] = raw[1];
++    }
++}
++
++// Online softmax of one tile's S^T and O^T += V^T P^T.
++__device__ __forceinline__ void softmax_pv(
++    f32x16 (&s)[2],
++    i32x8 (&vt)[2],
++    float scale,
++    int key0,
++    bool edge,
++    int query,   // absolute position of this lane's query row
++    int key_hi,  // keys from here on are unseen (stale or never copied bytes)
++    int h2,
++    f32x16 (&acc)[2],
++    float& m_run,
++    float& l_run) {
++  if (edge) {  // causal limit, and stale V bytes zeroed (P is 0 there, but 0 x NaN is NaN)
++#pragma unroll
++    for (int kb = 0; kb < 2; ++kb)
++#pragma unroll
++      for (int i = 0; i < 16; ++i)
++        if (key0 + pv_key(h2, 16 * kb + i) > query) s[kb][i] = -INFINITY;
++#pragma unroll
++    for (int db = 0; db < 2; ++db)
++#pragma unroll
++      for (int w = 0; w < 8; ++w) {
++        uint32_t keep = 0;
++#pragma unroll
++        for (int b = 0; b < 4; ++b)
++          if (key0 + pv_key(h2, 4 * w + b) < key_hi) keep |= 0xFFu << (8 * b);
++        vt[db][w] &= keep;
++      }
++  }
++  float part[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};  // row max: four independent chains (exact)
++#pragma unroll
++  for (int i = 0; i < 8; ++i)
++#pragma unroll
++    for (int c = 0; c < 4; ++c)
++      part[c] = fmaxf(part[c], s[c >> 1][8 * (c & 1) + i]);
++  const float mx = fmaxf(fmaxf(part[0], part[1]), fmaxf(part[2], part[3]));
++  const float m_new = fmaxf(m_run, half_max(mx) * scale);  // scale > 0
++  const float base = m_new == -INFINITY ? 0.f : m_new;
++  const float rescale = __builtin_amdgcn_exp2f(m_run - base);  // exactly 1 while the max holds
++  m_run = m_new;
++  // No inline asm on this path: the hazard recognizer cannot see into it (TRANS and MFMA results need wait states
++  // before a VALU reads them). Two-lane vector forms let the compiler use v_pk_fma_f32 / v_pk_add_f32.
++  f32x2 sum;  // two fp32 partial sums (even / odd elements), as v4 (bit-identical)
++  i32x8 pf;   // P^T as the PV B operand, FP8: byte e = 16kb + i is S^T element (kb, i)
++#pragma unroll
++  for (int kb = 0; kb < 2; ++kb)
++#pragma unroll
++    for (int i = 0; i < 16; i += 4) {
++      const f32x2 sc = {scale, scale}, shift = {-base, -base};
++      const f32x2 x01 = __builtin_elementwise_fma(f32x2{s[kb][i], s[kb][i + 1]}, sc, shift);
++      const f32x2 x23 = __builtin_elementwise_fma(f32x2{s[kb][i + 2], s[kb][i + 3]}, sc, shift);
++      float p[4] = {
++          __builtin_amdgcn_exp2f(x01[0]),
++          __builtin_amdgcn_exp2f(x01[1]),
++          __builtin_amdgcn_exp2f(x23[0]),
++          __builtin_amdgcn_exp2f(x23[1])};
++      const f32x2 pair = f32x2{p[0], p[1]} + f32x2{p[2], p[3]};
++      sum = kb == 0 && i == 0 ? pair : sum + pair;
++      // bytes 2-3 of the first half are overwritten by the second: any old value, p[0]'s register avoids a copy
++      const int w = __builtin_amdgcn_cvt_pk_fp8_f32(p[0], p[1], __builtin_bit_cast(int, p[0]), false);
++      pf[4 * kb + i / 4] = __builtin_amdgcn_cvt_pk_fp8_f32(p[2], p[3], w, true);
++    }
++  l_run = l_run * rescale + (sum[0] + sum[1]);
++  if (__builtin_amdgcn_ballot_w64(rescale != 1.0f)) {  // rare once the running max settles
++#pragma unroll
++    for (int db = 0; db < 2; ++db)
++      acc[db] *= rescale;
++  }
++  // O^T[d, rows] += V^T P^T per d-block of 32
++#pragma unroll
++  for (int db = 0; db < 2; ++db)
++    acc[db] = mfma32(vt[db], pf, acc[db]);
++}
++
++// Work list: request r with T new tokens and kvlen keys owns ceil(T / 32) query blocks; block j sees keys
++// [0, min(kvlen - T + 32(j + 1), kvlen)), i.e. ceil(that / 64) tiles. One 256-thread workgroup writes it: every
++// request's first block (a prefix over requests), then one block per thread (its request by binary search) with a
++// running tile prefix, so the attention kernel can hand every workgroup an equal share of all W tiles.
++// Share [lo, hi) of the W tiles for the attention workgroup with logical index i (of G): floor(i W / G), in 32-bit
++// arithmetic (i (W mod G) < G^2) so the merge's loops over shares stay cheap.
++__device__ __forceinline__ int share_begin(int i, int tiles, int groups) {
++  const unsigned g = static_cast<unsigned>(groups), w = static_cast<unsigned>(tiles);
++  return static_cast<int>(static_cast<unsigned>(i) * (w / g) + static_cast<unsigned>(i) * (w % g) / g);
++}
++
++constexpr int kPlanThreads = 256;
++
++__device__ __forceinline__ int block_tiles(int context, int kvlen, int j) {
++  return (min(context + kBlockQ * (j + 1), kvlen) + kTile - 1) / kTile;
++}
++
++// inclusive prefix sum over the workgroup (kPlanThreads threads, 4 waves); also returns the total
++__device__ __forceinline__ int workgroup_scan(int x, int* scratch, int& total) {
++  const int lane = threadIdx.x & 63, wave = threadIdx.x >> 6;
++#pragma unroll
++  for (int d = 1; d < 64; d <<= 1) {
++    const int v = __shfl_up(x, d);
++    if (lane >= d) x += v;
++  }
++  if (lane == 63) scratch[wave] = x;
++  __syncthreads();
++  int before = 0;
++  total = 0;
++#pragma unroll
++  for (int w = 0; w < kPlanThreads / 64; ++w) {
++    before += w < wave ? scratch[w] : 0;
++    total += scratch[w];
++  }
++  __syncthreads();
++  return x + before;
++}
++
++__global__ __launch_bounds__(kPlanThreads) void plan_kernel(const Params __grid_constant__ p) {
++  __shared__ int scratch[kPlanThreads / 64];
++  const PlanLayout lay = plan_layout(p);
++  int32_t* first_block = lay.request_first;
++  int blocks = 0;
++  for (int base = 0; base < p.num_seqs; base += kPlanThreads) {
++    const int r = base + threadIdx.x;
++    const int count = r < p.num_seqs ? (p.cu_q[r + 1] - p.cu_q[r] + kBlockQ - 1) / kBlockQ : 0;
++    int total;
++    const int incl = workgroup_scan(count, scratch, total);
++    if (r < p.num_seqs) first_block[r] = blocks + incl - count;
++    blocks += total;
++  }
++  __syncthreads();  // first_block[] visible to the whole workgroup
++  int tiles = 0;
++  for (int base = 0; base < blocks; base += kPlanThreads) {
++    const int x = base + threadIdx.x;
++    int work = 0;
++    if (x < blocks) {
++      int a = 0, z = p.num_seqs;  // last request whose first block is <= x (a request without blocks ties with
++      while (z - a > 1) {         // the next one, and the search lands on the later, non-empty request)
++        const int mid = (a + z) >> 1;
++        if (first_block[mid] <= x)
++          a = mid;
++        else
++          z = mid;
++      }
++      const int q_start = p.cu_q[a];
++      const int q_len = p.cu_q[a + 1] - q_start;
++      const int kvlen = static_cast<int>(p.seqlens[a]);
++      const int local = x - first_block[a];
++      *reinterpret_cast<i32x8*>(lay.info + kInfo * x) = i32x8{a, local, q_start, q_len, kvlen, 0, 0, 0};
++      work = block_tiles(kvlen - q_len, kvlen, local);
++    }
++    int total;
++    const int incl = workgroup_scan(work, scratch, total);
++    if (x < blocks) lay.prefix[x] = tiles + incl - work;
++    tiles += total;
++  }
++  if (threadIdx.x == 0) {
++    lay.prefix[blocks] = tiles;
++    p.plan[0] = blocks;
++    p.plan[1] = tiles;
++  }
++  __syncthreads();  // the prefix is complete
++  for (int i = threadIdx.x; i < p.num_workgroups; i += kPlanThreads) {
++    const int lo = share_begin(i, tiles, p.num_workgroups);
++    int a = 0, z = max(blocks, 1);  // last block whose first tile is <= lo
++    while (z - a > 1) {
++      const int mid = (a + z) >> 1;
++      if (lay.prefix[mid] <= lo)
++        a = mid;
++      else
++        z = mid;
++    }
++    lay.share_first[i] = a;
++  }
++}
++
++// Rows of this wave and their output / partial addressing, common to the attention and the merge kernels.
++struct Rows {
++  int h, head, token[kNb];
++};
++
++__device__ __forceinline__ Rows wave_rows(int wave, int n) {
++  Rows r;
++  r.h = wave >> 2;
++  r.head = 8 * r.h + 4 * (wave & 1) + (n & 3);
++#pragma unroll
++  for (int nb = 0; nb < kNb; ++nb)  // row n of N block nb: token 16nb + 8((w / 2) % 2) + n / 4
++    r.token[nb] = 16 * nb + 8 * ((wave >> 1) & 1) + (n >> 2);
++  return r;
++}
++
++// O^T accumulator lane (n, h2) holds d = 32db + 8(i / 4) + 4h2 + i % 4 of row n
++__device__ __forceinline__ void store_rows(
++    const Params& p,
++    const Rows& rows,
++    int64_t row0,  // first token of the block in q / out
++    int valid,
++    int h2,
++    const f32x16 (&acc)[kNb][2],
++    const float (&l_run)[kNb]) {
++  typedef __attribute__((ext_vector_type(4))) __bf16 bf16x4;
++#pragma unroll
++  for (int nb = 0; nb < kNb; ++nb) {
++    const float inverse = *p.v_descale / half_sum(l_run[nb]);  // a wave-wide swap: before the per-row branch
++    if (rows.token[nb] < valid) {
++      __bf16* dst = p.out + (row0 + rows.token[nb]) * p.o_stride0 + rows.head * p.o_stride1 + 4 * h2;
++#pragma unroll
++      for (int db = 0; db < 2; ++db)
++#pragma unroll
++        for (int r = 0; r < 4; ++r)
++          *reinterpret_cast<bf16x4*>(dst + 32 * db + 8 * r) = bf16x4{
++              static_cast<__bf16>(acc[nb][db][4 * r] * inverse),
++              static_cast<__bf16>(acc[nb][db][4 * r + 1] * inverse),
++              static_cast<__bf16>(acc[nb][db][4 * r + 2] * inverse),
++              static_cast<__bf16>(acc[nb][db][4 * r + 3] * inverse)};
++    }
++  }
++}
++
++__device__ __forceinline__ float* piece_slot(const Params& p, int i, int which, int wave) {
++  return p.partials + (static_cast<int64_t>(i) * 2 + which) * kPieceFloats + wave * kWaveFloats;
++}
++
++__global__ __launch_bounds__(kThreads) void extend_kernel(const Params __grid_constant__ p) {  // one workgroup per CU
++  __shared__ __attribute__((aligned(16))) uint8_t ring[kRing][2 * kTileBytes];
++
++  const int tid = threadIdx.x;
++  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
++  const int lane = tid & 63;
++  const int n = lane & 31;  // accumulator column = query row of this wave
++  const int h2 = lane >> 5;
++
++  // Workgroup i runs on XCD i % 8; logical shares are contiguous per XCD so neighbouring blocks (the same request's
++  // K/V tiles) meet in one XCD's L2. Every share holds the same number of tiles, so no CU idles for ragged batches.
++  const int groups = p.num_workgroups;
++  const int i = (blockIdx.x % 8) * (groups / 8) + blockIdx.x / 8;
++  const int num_blocks = __builtin_amdgcn_readfirstlane(p.plan[0]);
++  const int tiles_total = __builtin_amdgcn_readfirstlane(p.plan[1]);
++  const PlanLayout lay = plan_layout(p);
++  const int32_t* prefix = lay.prefix;
++  const int lo = share_begin(i, tiles_total, groups);
++  const int hi = share_begin(i + 1, tiles_total, groups);
++  if (lo >= hi) return;
++  int b = __builtin_amdgcn_readfirstlane(lay.share_first[i]);  // last block whose first tile is <= lo
++
++  const Rows rows = wave_rows(wave, n);
++  const float scale = p.scale * *p.q_descale * *p.k_descale;
++  // K fragment of key block kb: row 32kb + n, bytes h*64 + 32h2 .. + 31 (16-byte chunks 4h + 2h2, + 1).
++  // V^T fragment (db, c): lane pair j of each 16-lane group addresses key row pv_key(h2, 8c + j) at bytes
++  // h*64 + 32db + 16((lane / 16) % 2) + 8(lane % 2); the transposed read gives lane l byte l % 16 of rows j = 0..7.
++  int k_off[2][2], v_off[2][4];
++#pragma unroll
++  for (int kb = 0; kb < 2; ++kb)
++#pragma unroll
++    for (int c = 0; c < 2; ++c)
++      k_off[kb][c] = slot(32 * kb + n, 4 * rows.h + 2 * h2 + c);
++#pragma unroll
++  for (int db = 0; db < 2; ++db)
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++      const int j = (lane & 15) >> 1;
++      const int byte = rows.h * 64 + 32 * db + 16 * ((lane >> 4) & 1) + 8 * (lane & 1);
++      v_off[db][c] = kTileBytes + slot(pv_key(h2, 8 * c + j), byte >> 4) + (byte & 15);
++    }
++
++  for (;; ++b) {  // the pieces of this share: a block's tiles [t0, t1)
++    const int block_first = __builtin_amdgcn_readfirstlane(prefix[b]);
++    const int block_next = __builtin_amdgcn_readfirstlane(prefix[b + 1]);
++    const int t0 = max(lo, block_first) - block_first;
++    const int t1 = min(hi, block_next) - block_first;
++    const i32x8 info = *reinterpret_cast<const i32x8*>(lay.info + kInfo * b);
++    const int seq = __builtin_amdgcn_readfirstlane(info[0]);
++    const int local = __builtin_amdgcn_readfirstlane(info[1]);
++    const int q_start = __builtin_amdgcn_readfirstlane(info[2]);
++    const int q_len = __builtin_amdgcn_readfirstlane(info[3]);
++    const int kvlen = __builtin_amdgcn_readfirstlane(info[4]);
++    const int qpos0 = kvlen - q_len + local * kBlockQ;        // absolute position of token 0 of this block
++    const int valid = min(kBlockQ, q_len - local * kBlockQ);  // tokens of this block that exist
++    const int key_end = min(qpos0 + kBlockQ, kvlen);          // keys seen by the block: [0, key_end)
++    const int last_page = (kvlen - 1) >> 4;
++    const int32_t* table_row = p.table + static_cast<int64_t>(seq) * p.table_stride;
++    const int64_t row0 = static_cast<int64_t>(q_start) + local * kBlockQ;
++
++    int query[kNb];
++    i32x8 qf[kNb];  // Q^T as the QK B operand: dims 32h2 .. + 31 of row n
++#pragma unroll
++    for (int nb = 0; nb < kNb; ++nb) {
++      query[nb] = qpos0 + rows.token[nb];
++      const uint8_t* src =
++          p.q + (row0 + min(rows.token[nb], valid - 1)) * p.q_stride0 + rows.head * p.q_stride1 + 32 * h2;
++      const i32x4 a = *reinterpret_cast<const i32x4*>(src);
++      const i32x4 c = *reinterpret_cast<const i32x4*>(src + 16);
++      qf[nb] = i32x8{a[0], a[1], a[2], a[3], c[0], c[1], c[2], c[3]};
++    }
++
++    f32x16 acc[kNb][2] = {};
++    float m_run[kNb], l_run[kNb];
++#pragma unroll
++    for (int nb = 0; nb < kNb; ++nb) {
++      m_run[nb] = -INFINITY;
++      l_run[nb] = 0.f;
++    }
++
++    // kRing-deep LDS ring, one barrier per group of 4 tiles: the group at tile T waits for tiles T .. T + 3,
++    // refills the four buffers of the previous group (every wave is past its reads after the barrier) with tiles
++    // T + kRing - 4 .. T + kRing - 1, then attends its four tiles without synchronizing, so waves drift and overlap.
++    static_assert(kRing == 8, "two groups of 4 tiles: the prologue fills one group");
++    const int count = t1 - t0;     // tiles of this piece, numbered from t0
++    __builtin_amdgcn_s_barrier();  // every wave is past the previous piece's reads of the ring
++    {
++      const int32_t* const e[4] = {
++          page_entry(table_row, t0, last_page, wave),
++          page_entry(table_row, t0 + 1, last_page, wave),
++          page_entry(table_row, t0 + 2, last_page, wave),
++          page_entry(table_row, t0 + 3, last_page, wave)};
++      int pg[4];
++      load_pages4(e, pg);
++#pragma unroll
++      for (int t = 0; t < 4; ++t)
++        if (t < count) issue_tile(p, pg[t], ring[t], wave, lane);
++    }
++    // land Q only now (its loads overlap the page ids and the first DMAs): once it passes through an asm the
++    // compiler no longer counts it as an outstanding vector load, which (with the ring DMAs invisible to it) would
++    // make it wait vmcnt(0) at the first MFMA of every tile
++#pragma unroll
++    for (int nb = 0; nb < kNb; ++nb)
++      asm volatile("" : "+v"(qf[nb]));
++    const auto attend = [&](int tile, const uint8_t* buf) {
++      i32x8 kf[2], vt[2];
++      load_k(buf, k_off, kf);
++      load_vt(buf, v_off, vt);
++      const int key0 = tile * kTile;
++#pragma unroll
++      for (int nb = 0; nb < kNb; ++nb) {
++        f32x16 s[2];
++#pragma unroll
++        for (int kb = 0; kb < 2; ++kb)
++          s[kb] = mfma32(kf[kb], qf[nb], f32x16{});
++        softmax_pv(s, vt, scale, key0, key0 + kTile - 1 > qpos0, query[nb], key_end, h2, acc[nb], m_run[nb], l_run[nb]);
++      }
++    };
++    const auto step = [&](int t, int buf_index) {  // t: tile number within the piece
++      const int next = t + kRing - 4;
++      const int32_t* const e[4] = {
++          page_entry(table_row, t0 + next, last_page, wave),
++          page_entry(table_row, t0 + next + 1, last_page, wave),
++          page_entry(table_row, t0 + next + 2, last_page, wave),
++          page_entry(table_row, t0 + next + 3, last_page, wave)};
++      int pg[4];
++      if (t + kRing - 5 < count)
++        wait_and_barrier4<2 * (kRing - 8)>(e, pg);
++      else
++        wait_and_barrier4<0>(e, pg);
++      uint8_t* free_buf = ring[(buf_index + kRing - 4) % kRing];
++#pragma unroll
++      for (int k = 0; k < 4; ++k)
++        if (next + k < count) issue_tile(p, pg[k], free_buf + 2 * k * kTileBytes, wave, lane);
++#pragma unroll
++      for (int k = 0; k < 4; ++k)
++        if (t + k < count) attend(t0 + t + k, ring[buf_index + k]);
++    };
++    for (int t = 0; t < count; t += kRing) {
++#pragma unroll
++      for (int bi = 0; bi < kRing; bi += 4)
++        if (t + bi < count) step(t + bi, bi);
++    }
++
++    if (t0 == 0 && t1 == block_next - block_first) {
++      store_rows(p, rows, row0, valid, h2, acc, l_run);
++    } else {  // a split block: the merge kernel combines its pieces (slot 0: the share's first piece)
++      float* dst = piece_slot(p, i, block_first <= lo ? 0 : 1, wave);
++#pragma unroll
++      for (int nb = 0; nb < kNb; ++nb) {
++#pragma unroll
++        for (int db = 0; db < 2; ++db)
++#pragma unroll
++          for (int g = 0; g < 4; ++g)
++            *reinterpret_cast<f32x4*>(dst + (((nb * 2 + db) * 4 + g) * 64 + lane) * 4) =
++                f32x4{acc[nb][db][4 * g], acc[nb][db][4 * g + 1], acc[nb][db][4 * g + 2], acc[nb][db][4 * g + 3]};
++        dst[kNb * 2 * 16 * 64 + nb * 64 + lane] = m_run[nb];
++        dst[kNb * 2 * 16 * 64 + (kNb + nb) * 64 + lane] = l_run[nb];
++      }
++    }
++    if (block_next >= hi) break;
++  }
++}
++
++// Blocks split across workgroups: combine the pieces' (m, l, acc) in each lane's own register layout. One 64-lane
++// workgroup per (block, wave of the attention kernel): split blocks are few, so the merge spreads over CUs.
++__global__ __launch_bounds__(64) void merge_kernel(const Params __grid_constant__ p) {
++  const int b = blockIdx.x;
++  const int num_blocks = __builtin_amdgcn_readfirstlane(p.plan[0]);
++  if (b >= num_blocks) return;
++  const int groups = p.num_workgroups;
++  const int tiles_total = p.plan[1];
++  const PlanLayout lay = plan_layout(p);
++  const int first = lay.prefix[b], next = lay.prefix[b + 1];
++  // shares covering tiles [first, next): i_a holds tile first, i_b tile next - 1
++  int i_a = static_cast<int>(static_cast<int64_t>(first) * groups / tiles_total);
++  while (i_a > 0 && share_begin(i_a, tiles_total, groups) > first)
++    --i_a;
++  while (share_begin(i_a + 1, tiles_total, groups) <= first)
++    ++i_a;
++  int i_b = i_a;
++  while (share_begin(i_b + 1, tiles_total, groups) < next)
++    ++i_b;
++  if (i_a == i_b && share_begin(i_a, tiles_total, groups) <= first) return;  // whole in one share: stored there
++
++  const int wave = blockIdx.y;
++  const int lane = threadIdx.x;
++  const int n = lane & 31;
++  const int h2 = lane >> 5;
++  const Rows rows = wave_rows(wave, n);
++  // pass 1: the row maxima over the pieces (independent loads); pass 2: weights exp2(m_i - M), so every piece's
++  // loads are independent of the others and can be in flight together
++  constexpr int kStats = kNb * 2 * 16 * 64;  // offset of m, l in a wave's slot
++  const auto slot_of = [&](int i) {
++    return piece_slot(p, i, first <= share_begin(i, tiles_total, groups) ? 0 : 1, wave);
++  };
++  const auto empty = [&](int i) {
++    return share_begin(i, tiles_total, groups) >= share_begin(i + 1, tiles_total, groups);
++  };
++  // branch-free over the pieces (an empty share wrote nothing: its slot is read but weighted out), unrolled so the
++  // loads of several pieces are in flight together
++  float m_all[kNb];
++#pragma unroll
++  for (int nb = 0; nb < kNb; ++nb)
++    m_all[nb] = -INFINITY;
++#pragma unroll 8
++  for (int i = i_a; i <= i_b; ++i) {
++    const float* src = slot_of(i);
++    const bool skip = empty(i);
++#pragma unroll
++    for (int nb = 0; nb < kNb; ++nb) {
++      const float m = src[kStats + nb * 64 + lane];
++      m_all[nb] = fmaxf(m_all[nb], skip ? -INFINITY : m);
++    }
++  }
++  float base[kNb];
++#pragma unroll
++  for (int nb = 0; nb < kNb; ++nb)
++    base[nb] = m_all[nb] == -INFINITY ? 0.f : m_all[nb];
++  f32x16 acc[kNb][2] = {};
++  float l_run[kNb] = {};
++#pragma unroll 4
++  for (int i = i_a; i <= i_b; ++i) {
++    const float* src = slot_of(i);
++    const bool skip = empty(i);
++#pragma unroll
++    for (int nb = 0; nb < kNb; ++nb) {
++      const float w = skip ? 0.f : __builtin_amdgcn_exp2f(src[kStats + nb * 64 + lane] - base[nb]);
++      l_run[nb] += w * src[kStats + (kNb + nb) * 64 + lane];
++#pragma unroll
++      for (int db = 0; db < 2; ++db)
++#pragma unroll
++        for (int g = 0; g < 4; ++g) {
++          const f32x4 x = *reinterpret_cast<const f32x4*>(src + (((nb * 2 + db) * 4 + g) * 64 + lane) * 4);
++#pragma unroll
++          for (int e = 0; e < 4; ++e)
++            acc[nb][db][4 * g + e] += w * x[e];
++        }
++    }
++  }
++  const i32x8 info = *reinterpret_cast<const i32x8*>(lay.info + kInfo * b);
++  const int local = __builtin_amdgcn_readfirstlane(info[1]);
++  const int q_start = __builtin_amdgcn_readfirstlane(info[2]);
++  const int q_len = __builtin_amdgcn_readfirstlane(info[3]);
++  store_rows(
++      p, rows, static_cast<int64_t>(q_start) + local * kBlockQ, min(kBlockQ, q_len - local * kBlockQ), h2, acc, l_run);
++}
++
++}  // namespace extend
++
++}  // namespace muse_spark
++
++void muse_extend_attention_sk(
++    tvm::ffi::TensorView q,          // [tokens, 16, 64] fp8 e4m3
++    tvm::ffi::TensorView k,          // [pages, 16, 2, 64] fp8 e4m3
++    tvm::ffi::TensorView v,          // like k
++    tvm::ffi::TensorView out,        // [tokens, 16, 64] bf16
++    tvm::ffi::TensorView cu_q,       // [num_seqs + 1] int32
++    tvm::ffi::TensorView seqlens,    // [num_seqs] int64 KV lengths
++    tvm::ffi::TensorView table,      // [num_seqs, width] int32 page ids
++    tvm::ffi::TensorView q_descale,  // [1] fp32
++    tvm::ffi::TensorView k_descale,  // [1] fp32
++    tvm::ffi::TensorView v_descale,  // [1] fp32
++    tvm::ffi::TensorView plan,       // [plan_ints(max_blocks, workgroups, num_seqs)] int32 workspace
++    tvm::ffi::TensorView partials,   // [workgroups, 2, kPieceFloats] fp32 workspace
++    double scale) {
++  using namespace host;
++  namespace extend = muse_spark::extend;
++
++  SymbolicDevice device_;
++  device_.set_options<kDLCUDA>();
++  auto N = SymbolicSize{"num_seqs"};
++  auto T = SymbolicSize{"num_tokens"};
++  TensorMatcher({T, 16, 64}).with_strides({-1, -1, 1}).with_device(device_).verify(q);
++  TensorMatcher({T, 16, 64}).with_strides({-1, -1, 1}).with_dtype<bf16_t>().with_device(device_).verify(out);
++  TensorMatcher({-1, 16, 2, 64}).with_strides({-1, 128, 64, 1}).with_device(device_).verify(k).verify(v);
++  TensorMatcher({N, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(table);
++  TensorMatcher({N}).with_dtype<int64_t>().with_device(device_).verify(seqlens);
++  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device_).verify(cu_q);
++  auto G = SymbolicSize{"workgroups"};
++  TensorMatcher({G, 2, extend::kPieceFloats}).with_dtype<float>().with_device(device_).verify(partials);
++  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device_).verify(plan);
++  const int64_t num_seqs = N.unwrap();
++  const int64_t num_tokens = T.unwrap();
++  RuntimeCheck(cu_q.size(0) == num_seqs + 1, "cu_q must have num_seqs + 1 entries");
++  RuntimeCheck(q.dtype().bits == 8 && k.dtype().bits == 8 && v.dtype().bits == 8, "Q/K/V must be FP8 e4m3");
++  RuntimeCheck(k.stride(0) == v.stride(0), "K and V page strides differ");
++  const int64_t max_blocks = T.unwrap() / extend::kBlockQ + N.unwrap();
++  RuntimeCheck(plan.size(0) >= extend::plan_ints(max_blocks, G.unwrap(), N.unwrap()), "plan workspace too small");
++  RuntimeCheck(G.unwrap() % 8 == 0 && G.unwrap() > 0 && G.unwrap() <= 1024, "workgroups: a multiple of 8 in 8 .. 1024");
++  if (num_seqs == 0 || num_tokens == 0) return;
++
++  const extend::Params params{
++      .q = static_cast<const uint8_t*>(q.data_ptr()),
++      .k = static_cast<const uint8_t*>(k.data_ptr()),
++      .v = static_cast<const uint8_t*>(v.data_ptr()),
++      .table = static_cast<const int32_t*>(table.data_ptr()),
++      .seqlens = static_cast<const int64_t*>(seqlens.data_ptr()),
++      .cu_q = static_cast<const int32_t*>(cu_q.data_ptr()),
++      .out = static_cast<__bf16*>(out.data_ptr()),
++      .q_descale = static_cast<const float*>(q_descale.data_ptr()),
++      .k_descale = static_cast<const float*>(k_descale.data_ptr()),
++      .v_descale = static_cast<const float*>(v_descale.data_ptr()),
++      .q_stride0 = q.stride(0),
++      .q_stride1 = q.stride(1),
++      .o_stride0 = out.stride(0),
++      .o_stride1 = out.stride(1),
++      .page_stride = k.stride(0),
++      .table_stride = static_cast<int32_t>(table.stride(0)),
++      .num_seqs = static_cast<int32_t>(num_seqs),
++      .max_blocks = static_cast<int32_t>(max_blocks),
++      .num_workgroups = static_cast<int32_t>(G.unwrap()),
++      .scale = static_cast<float>(scale),
++      .plan = static_cast<int32_t*>(plan.data_ptr()),
++      .partials = static_cast<float*>(partials.data_ptr()),
++  };
++  const auto stream = device_.unwrap();
++  LaunchKernel(1, extend::kPlanThreads, stream)(extend::plan_kernel, params);
++  LaunchKernel(static_cast<unsigned>(params.num_workgroups), extend::kThreads, stream)(extend::extend_kernel, params);
++  LaunchKernel(dim3(static_cast<unsigned>(max_blocks), 8), 64, stream)(extend::merge_kernel, params);
++}
++
++}  // namespace sglang
+diff --git a/sglang/kernels/ops/muse_spark/extend_attention.py b/sglang/kernels/ops/muse_spark/extend_attention.py
+index ce09d191..c5dab133 100644
+--- a/sglang/kernels/ops/muse_spark/extend_attention.py
++++ b/sglang/kernels/ops/muse_spark/extend_attention.py
+@@ -1,6 +1,8 @@
+ """gfx950 full-layer extend attention for Muse Spark (csrc/muse_spark/extend_attention.cuh): FP8 Q / K / V,
+ 16 Q / 2 KV heads, head_dim 64, 16-token pages; the aiter unified-attention call's dtypes and math, one pass over
+-the keys per 32-token query block. Callers fall back to their own path whenever this returns False.
++the keys per 32-token query block. Batches that do not fill whole CU rounds take the stream-K variant
++(csrc/muse_spark/extend_attention_sk.cuh): every CU an equal share of all (block, key tile) work, blocks split
++across CUs merged from fp32 partials. Callers fall back to their own path whenever this returns False.
+ """
+ 
+ from __future__ import annotations
+@@ -21,6 +23,18 @@ if TYPE_CHECKING:
+ _LOG2E = 1.4426950408889634
+ _TOKENS_PER_WORKGROUP = 32  # kBlockQ
+ _MIN_ROUND_FILL = 0.9
++# Stream-K from this many cached + new keys (the batch's longest): below it aiter's single-pass 2D call wins
++# (4000 new x 0 cached: 76 vs 98 us on MI350X; 2048 x 4096: a tie).
++_SK_MIN_KV = 8192
++# ... and from this many (query block, key tile) pairs, an upper bound on the batch's work: below it the stream-K
++# fixed cost (three launches, a partial per CU) loses (256 + 40 + 8 new over 0 / 9k / 30 cached: 164 vs 80 us).
++_SK_MIN_TILES = 2048
++# ... and from 32 new tokens per request on average: batches of shorter extends lose accuracy vs fp32 on stream-K
++# (64 x 8 new tokens: rel-L2 1.0026-1.0033 x the aiter call's, every other measured shape <= 1.0025 x).
++_SK_MIN_TOKENS_PER_REQUEST = 32
++# kPieceFloats: one split block's (m, l, acc) over 8 waves
++_SK_PIECE_FLOATS = 8 * (2 * 2 * 16 * 64 + 2 * 2 * 64)
++_sk_partials: dict = {}
+ 
+ 
+ @functools.lru_cache(maxsize=None)
+@@ -29,6 +43,7 @@ def _num_cus(device_index: int) -> int:
+ 
+ 
+ _extend_hip_logged = False
++_extend_sk_logged = False
+ 
+ 
+ def _worth_it(num_tokens: int, num_seqs: int, device_index: int) -> bool:
+@@ -53,6 +68,34 @@ def _jit_module() -> Module:
+     )
+ 
+ 
++@cache_once
++def _sk_jit_module() -> Module:
++    return load_jit(
++        "muse_extend_attention_sk",
++        cuda_files=["muse_spark/extend_attention_sk.cuh"],
++        cuda_wrappers=[("extend", "muse_extend_attention_sk")],
++    )
++
++
++def _sk_workspace(device_index: int) -> torch.Tensor:
++    """Partials of blocks split across workgroups: one workgroup per CU (a multiple of 8), two pieces each."""
++    buf = _sk_partials.get(device_index)
++    if buf is None:
++        groups = _num_cus(device_index)
++        groups -= groups % 8
++        buf = torch.empty(
++            groups, 2, _SK_PIECE_FLOATS, dtype=torch.float32, device=f"cuda:{device_index}"
++        )
++        _sk_partials[device_index] = buf
++    return buf
++
++
++def prepare_extend_attention(device_index: int) -> None:
++    """Build the stream-K kernels and allocate their ~70 MB workspace at init, outside any graph capture."""
++    _sk_jit_module()
++    _sk_workspace(device_index)
++
++
+ def muse_extend_attention_fp8(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -79,21 +122,55 @@ def muse_extend_attention_fp8(
+         and q_descale is not None
+         and k_descale is not None
+         and v_descale is not None
+-        and _worth_it(q.shape[0], cu_seqlens_q.shape[0] - 1, q.device.index)
+     ):
+         return False
+-    global _extend_hip_logged
+-    if not _extend_hip_logged:
+-        _extend_hip_logged = True
++    num_seqs = cu_seqlens_q.shape[0] - 1
++    if _worth_it(q.shape[0], num_seqs, q.device.index):
++        global _extend_hip_logged
++        if not _extend_hip_logged:
++            _extend_hip_logged = True
++            logging.getLogger(__name__).info(
++                "Muse gfx950 HIP extend attention active: tokens=%d requests=%d",
++                q.shape[0],
++                num_seqs,
++            )
++        if seqused_k.dtype != torch.int64:
++            seqused_k = seqused_k.long()
++        _jit_module().extend(
++            q, k, v, out, cu_seqlens_q, seqused_k, block_table, q_descale, k_descale, v_descale,
++            softmax_scale * _LOG2E,
++        )  # fmt: skip
++        return True
++    # block_table is as wide as the batch's longest KV in pages
++    max_kv = block_table.shape[1] * k.shape[1]
++    max_blocks = q.shape[0] // _TOKENS_PER_WORKGROUP + num_seqs
++    if (
++        max_kv < _SK_MIN_KV
++        or max_blocks * -(-max_kv // 64) < _SK_MIN_TILES
++        or q.shape[0] < _SK_MIN_TOKENS_PER_REQUEST * num_seqs
++    ):
++        return False
++    partials = _sk_workspace(q.device.index)
++    global _extend_sk_logged
++    if not _extend_sk_logged:
++        _extend_sk_logged = True
+         logging.getLogger(__name__).info(
+-            "Muse gfx950 HIP extend attention active: tokens=%d requests=%d",
++            "Muse gfx950 HIP extend attention active (stream-K): tokens=%d requests=%d max_kv=%d",
+             q.shape[0],
+-            cu_seqlens_q.shape[0] - 1,
++            num_seqs,
++            max_kv,
+         )
+     if seqused_k.dtype != torch.int64:
+         seqused_k = seqused_k.long()
+-    _jit_module().extend(
+-        q, k, v, out, cu_seqlens_q, seqused_k, block_table, q_descale, k_descale, v_descale,
++    # int32 work list (PlanLayout in the .cuh): header, tile prefix, per-block records, per-share and per-request
++    # first blocks
++    plan = torch.empty(
++        8 + (max_blocks + 8) // 8 * 8 + 8 * max_blocks + partials.shape[0] + num_seqs,
++        dtype=torch.int32,
++        device=q.device,
++    )
++    _sk_jit_module().extend(
++        q, k, v, out, cu_seqlens_q, seqused_k, block_table, q_descale, k_descale, v_descale, plan, partials,
+         softmax_scale * _LOG2E,
+     )  # fmt: skip
+     return True
+diff --git a/sglang/srt/layers/attention/aiter_backend.py b/sglang/srt/layers/attention/aiter_backend.py
+index f4477ad8..046fbfe8 100755
+--- a/sglang/srt/layers/attention/aiter_backend.py
++++ b/sglang/srt/layers/attention/aiter_backend.py
+@@ -110,6 +110,7 @@ from sglang.kernels.ops.attention.swa_verify_splitkv import (
+ try:
+     from sglang.kernels.ops.muse_spark.extend_attention import (
+         muse_extend_attention_fp8,
++        prepare_extend_attention,
+     )
+ except ImportError:
+     muse_extend_attention_fp8 = None
+@@ -806,6 +807,9 @@ class AiterAttnBackend(AttentionBackend):
+             muse_extend_attention_fp8 is not None
+             and self.use_muse_attention_paths
+         )
++        if self.muse_extend_hip:
++            # build the stream-K extend kernels and allocate their workspace now, outside any graph capture
++            prepare_extend_attention(torch.cuda.current_device())
+         self._muse_extend_fp8_logged = False
+         self._muse_extend_kernels_logged = False
+         self.muse_verify_kernels = frozenset(

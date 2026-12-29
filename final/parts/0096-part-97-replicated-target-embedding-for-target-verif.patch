@@ -1,0 +1,291 @@
+From 744032382f104d70af546555c5a54dc1e02a3bd3 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:37 +0000
+Subject: [PATCH 096/103] part 97: replicated target embedding for target
+ verify and the DFlash draft block (default off)
+
+Code, default off (env switch); bit-exact gate passed with the switch on; byte-identical behavior with it off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/srt/environ.py                      |   4 +
+ sglang/srt/models/muse_spark_omni.py       |  23 +++-
+ sglang/srt/rocm_muse_spark/model.py        | 120 ++++++++++++++++++++-
+ sglang/srt/speculative/dflash_worker_v2.py |  30 +++++-
+ 4 files changed, 173 insertions(+), 4 deletions(-)
+
+diff --git a/sglang/srt/environ.py b/sglang/srt/environ.py
+index ccbe4a9c..8d1e4720 100644
+--- a/sglang/srt/environ.py
++++ b/sglang/srt/environ.py
+@@ -1920,6 +1920,10 @@ class Envs:
+     SGLANG_MUSE_FUSED_QKV_CACHE = EnvBool(True)
+     SGLANG_MUSE_QK_ROPE_CACHE = EnvBool(True)
+     SGLANG_MUSE_FUSED_UNPOOL_BOUNDARY = EnvBool(True)
++    # Target-verify and DFlash draft-block embeddings from a replicated full-vocab table: a local lookup in
++    # place of the vocab-parallel lookup + all-reduce (one nonzero addend per element, so the bytes are equal;
++    # load-time self-check). Costs vocab x hidden bf16 per rank (3.3 GB); off by default, set per cell.
++    SGLANG_MUSE_REPLICATED_EMBED = EnvBool(False)
+     # The attention O projection and the DFlash draft down at 8-32 rows from a tile-contiguous weight copy (the
+     # aiter Triton a16w16 kernel's exact twin, warm-up byte-identity probe per width). Costs 1.42 GB per rank; off
+     # by default, set per cell.
+diff --git a/sglang/srt/models/muse_spark_omni.py b/sglang/srt/models/muse_spark_omni.py
+index ec133dac..d27fe129 100644
+--- a/sglang/srt/models/muse_spark_omni.py
++++ b/sglang/srt/models/muse_spark_omni.py
+@@ -40,6 +40,7 @@ from sglang.srt.multimodal.mm_utils import (
+ )
+ from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
+ from sglang.srt.utils import add_prefix, is_cpu
++from sglang.srt.utils.active_log import log_active
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -131,6 +132,16 @@ class _NormalizedEmbedding(nn.Module):
+     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self._norm(self._embedding(input_ids))
+ 
++    def forward_replicated(self, input_ids: torch.Tensor) -> torch.Tensor:
++        """``forward`` with the lookup from the embedding's replicated table (ROCm SGLANG_MUSE_REPLICATED_EMBED): the
++        table rows are the served lookup's output for every id, so this equals ``forward`` byte for byte, without the
++        vocab-parallel all-reduce."""
++        return self._norm(F.embedding(input_ids, self._embedding.replicated_weight))
++
++    @property
++    def replicated_weight(self):
++        return getattr(self._embedding, "replicated_weight", None)
++
+     @property
+     def weight(self):
+         return self._embedding.weight
+@@ -272,7 +283,17 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
+             # forwards input_ids alone, the replay buffer retains its
+             # capture-time zeros and every prefill logit is invalid.  Use the
+             # same normalized embedding path as multimodal requests.
+-            input_embeds = self.get_input_embeddings()(input_ids)
++            embed = self.get_input_embeddings()
++            if (
++                forward_batch.forward_mode.is_target_verify()
++                and getattr(embed, "replicated_weight", None) is not None
++                and hasattr(embed, "forward_replicated")
++            ):
++                # ROCm SGLANG_MUSE_REPLICATED_EMBED: == embed(input_ids) byte for byte, no vocab-parallel all-reduce
++                log_active("Muse replicated embedding lookup (target verify)", input_ids.shape[0])
++                input_embeds = embed.forward_replicated(input_ids)
++            else:
++                input_embeds = embed(input_ids)
+         return super().forward(
+             input_ids, positions, forward_batch, input_embeds=input_embeds
+         )
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index e6e6d414..c3f1d750 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -141,6 +141,7 @@ from sglang.srt.utils import add_prefix
+ from sglang.srt.utils.active_log import log_active
+ 
+ from sglang.srt.utils.active_log import log_once, seen as _proof_seen
++from sglang.srt.utils.async_probe import maybe_detect_oob
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -483,6 +484,12 @@ _A16W16_TILES = {
+ _A16W16_TWIN_WEIGHTS = ((8192, 1024), (8192, 3584))
+ # Unpooler GEMM fused with the next FFN boundary's norms at decode / verify widths.
+ _FUSED_UNPOOL_BOUNDARY = envs.SGLANG_MUSE_FUSED_UNPOOL_BOUNDARY.get()
++# Target-verify embeddings (and the DFlash draft block's) from a replicated full-vocab table.
++_REPLICATED_EMBED = envs.SGLANG_MUSE_REPLICATED_EMBED.get()
++# Self-check widths: the verify widths (small-message all-reduce), then a wide sweep of the whole vocabulary.
++_REPLICATED_EMBED_CHECK_SMALL = (8, 16)
++_REPLICATED_EMBED_CHECK_SMALL_CALLS = 64
++_REPLICATED_EMBED_CHECK_SWEEP = 2048
+ # TP8 verify widths of 80+ rows: each rank computes its shard of the replicated pooler
+ # (+ router logits) and unpooler, and one launch per side gathers the 8 shards into the
+ # row epilogue (pre-expert norm + top-8; FFN boundary).
+@@ -704,6 +711,102 @@ def _dense_linear_dispatch(x: torch.Tensor, linear: nn.Linear, max_m: int) -> to
+     return linear(x)
+ 
+ 
++def _replicated_embedding_supported(embed) -> bool:
++    weight = getattr(embed, "weight", None)
++    return (
++        type(embed) is VocabParallelEmbedding
++        and weight is not None
++        and weight.is_cuda
++        and embed.tp_size > 1
++        and embed.tp_size == get_tp_group().world_size
++        and not embed.use_attn_tp_group
++        and not get_parallel().attn_dp_enabled
++    )
++
++
++def _all_ranks(ok: bool) -> bool:
++    """True only if ``ok`` holds on every TP rank (one CPU-group vote), so all ranks take the same path."""
++    flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
++    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=get_tp_group().cpu_group)
++    return bool(flag.item())
++
++
++def _bits(t: torch.Tensor) -> torch.Tensor:
++    return t.view({1: torch.uint8, 2: torch.int16, 4: torch.int32}[t.element_size()])
++
++
++def _table_digest(table: torch.Tensor) -> int:
++    """Order-sensitive int64 digest of the table's bits (row-chunked, no full-size temporaries)."""
++    digest = torch.zeros((), dtype=torch.int64, device=table.device)
++    for start in range(0, table.shape[0], _REPLICATED_EMBED_CHECK_SWEEP):
++        rows = _bits(table[start : start + _REPLICATED_EMBED_CHECK_SWEEP]).to(torch.int64)
++        weights = torch.arange(1, rows.shape[1] + 1, device=rows.device, dtype=torch.int64)
++        digest = digest * 1000003 + (rows * weights).sum() + start
++    return int(digest.item()) & ((1 << 62) - 1)
++
++
++def sync_replicated_embedding(embed, *, required: bool = False) -> bool:
++    """(Re)build ``embed.replicated_weight``: row ``v`` is the SERVED ``embed`` output (vocab-parallel lookup +
++    all-reduce) for token id ``v``, so a lookup in the table equals ``embed(ids)`` byte for byte by construction,
++    with no collective (the all-reduce sums one owner value with seven +0.0 rows; the table holds its result,
++    -0.0 canonicalized to +0.0 included). Built over every id in 2048-id calls, then checked at the verify widths
++    (8 / 16 rows, random ids, the small-message all-reduce) against fresh served lookups, and across ranks (equal
++    table digests). The ranks agree on every verdict, so they all take the same path. A rebuild (after the trained
++    mask row is merged into the shards) writes the same storage, so captured graphs keep the address; ``required``
++    makes it raise instead of falling back. Returns whether the table is in use."""
++    if not _all_ranks(_REPLICATED_EMBED and _replicated_embedding_supported(embed)):
++        if required:
++            raise RuntimeError("Muse replicated embedding: rebuild requested but the embedding no longer qualifies")
++        embed.replicated_weight = None
++        return False
++    group = get_tp_group()
++    device = embed.weight.device
++    vocab = int(embed.num_embeddings)
++    table = getattr(embed, "replicated_weight", None)
++    for start in range(0, vocab, _REPLICATED_EMBED_CHECK_SWEEP):
++        ids = torch.arange(start, min(start + _REPLICATED_EMBED_CHECK_SWEEP, vocab), device=device)
++        rows = embed(ids)
++        if table is None:
++            table = torch.empty((vocab, rows.shape[1]), dtype=rows.dtype, device=device)
++        table[start : start + rows.shape[0]].copy_(rows)
++    bad = torch.zeros((), dtype=torch.int64, device=device)
++    gen = torch.Generator(device="cpu").manual_seed(vocab)
++    for width in _REPLICATED_EMBED_CHECK_SMALL:
++        for _ in range(_REPLICATED_EMBED_CHECK_SMALL_CALLS):
++            ids = torch.randint(0, vocab, (width,), generator=gen).to(device)
++            bad += (_bits(embed(ids)) != _bits(F.embedding(ids, table))).sum()
++    bad = int(bad.item())
++    digest = _table_digest(table)
++    span = torch.tensor([digest, -digest], dtype=torch.int64)
++    torch.distributed.all_reduce(span, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group)
++    same_across_ranks = int(span[0]) == -int(span[1])
++    ok = _all_ranks(bad == 0 and same_across_ranks)
++    if not ok:
++        if required:
++            raise RuntimeError(
++                f"Muse replicated embedding: rebuilt table not byte-identical ({bad} elements, "
++                f"same across ranks {same_across_ranks})"
++            )
++        embed.replicated_weight = None
++        del table
++        torch.cuda.empty_cache()
++        logger.warning(
++            "Muse replicated embedding: NOT byte-identical (%d elements at the verify widths on this rank, same "
++            "across ranks %s), vocab-parallel path kept", bad, same_across_ranks,
++        )
++        return False
++    embed.replicated_weight = table
++    torch.cuda.empty_cache()
++    logger.info(
++        "Muse replicated embedding: table %s %s built from the served lookup over all %d ids; verify-width "
++        "self-check 0 mismatches over %d calls; digest %016x equal on all %d ranks (rank %d)",
++        list(table.shape), str(table.dtype).replace("torch.", ""), vocab,
++        len(_REPLICATED_EMBED_CHECK_SMALL) * _REPLICATED_EMBED_CHECK_SMALL_CALLS, digest,
++        group.world_size, group.rank_in_group,
++    )
++    return True
++
++
+ class MuseSpark1xRouter(nn.Module):
+     """Router with the checkpoint-native ``[hidden, experts]`` layout."""
+ 
+@@ -2130,9 +2233,20 @@ class MuseSpark1xModel(nn.Module):
+         forward_batch: ForwardBatch,
+         input_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        hidden_states = (
+-            self.embed_tokens(input_ids) if input_embeds is None else input_embeds
++        table = (
++            getattr(self.embed_tokens, "replicated_weight", None)
++            if input_embeds is None and forward_batch.forward_mode.is_target_verify()
++            else None
+         )
++        if table is not None:
++            # == self.embed_tokens(input_ids) byte for byte, without the vocab-parallel all-reduce
++            log_active("Muse replicated embedding lookup (target verify)", input_ids.shape[0])
++            maybe_detect_oob(input_ids, 0, table.shape[0], "Muse replicated embedding input id")
++            hidden_states = F.embedding(input_ids, table)
++        else:
++            hidden_states = (
++                self.embed_tokens(input_ids) if input_embeds is None else input_embeds
++            )
+         # embed_norm, the residual cast and the first layer's pre-norm in one launch
+         prologue = (
+             embed_pre_norm(
+@@ -2723,6 +2837,8 @@ class MuseSparkTextForCausalLM(nn.Module):
+         )
+ 
+     def post_load_weights(self) -> None:
++        if _REPLICATED_EMBED:
++            sync_replicated_embedding(self.model.embed_tokens)
+         moe_layers = [
+             layer.mlp
+             for layer in self.model.layers
+diff --git a/sglang/srt/speculative/dflash_worker_v2.py b/sglang/srt/speculative/dflash_worker_v2.py
+index 8b73884a..75c55b73 100644
+--- a/sglang/srt/speculative/dflash_worker_v2.py
++++ b/sglang/srt/speculative/dflash_worker_v2.py
+@@ -1546,7 +1546,30 @@ class DFlashWorkerV2(BaseSpecWorker):
+         all_reduce inside VocabParallelEmbedding gets mismatched calls. Gather
+         the full embedding once during init and keep it replicated, making
+         the draft block-id lookup a collective-free on-device F.embedding.
++
++        Muse Spark's replicated target embedding (SGLANG_MUSE_REPLICATED_EMBED) is
++        regathered here, after the trained mask row may have been merged into the
++        shards, into the same storage, and the draft block reuses it.
+         """
++        target_embed = self._target_worker.model_runner.model.get_input_embeddings()
++        # The multimodal Muse Spark model hands out a normalizing wrapper around the vocab-parallel embedding.
++        raw_embed = getattr(target_embed, "_embedding", target_embed)
++        if getattr(raw_embed, "replicated_weight", None) is not None:
++            from sglang.srt.rocm_muse_spark.model import sync_replicated_embedding
++
++            sync_replicated_embedding(raw_embed, required=True)
++            draft_embed = unwrap_lora_layer(
++                _resolve_dflash_embedding_module(
++                    self.draft_model, self._target_worker.model_runner.model
++                )
++            )
++            if draft_embed is target_embed:
++                if raw_embed is target_embed:
++                    self._full_embed_gpu = raw_embed.replicated_weight
++                elif hasattr(target_embed, "forward_replicated"):
++                    # the wrapper's norm on the replicated lookup (== target_embed(ids) byte for byte)
++                    self._full_embed_module = target_embed
++            return
+         if not get_parallel().attn_dp_enabled:
+             return
+ 
+@@ -2932,10 +2955,15 @@ class DFlashWorkerV2(BaseSpecWorker):
+ 
+         if self._full_embed_gpu is not None:
+             # Replicated lookup avoids the mismatched attn-TP all_reduce
+-            # inside VocabParallelEmbedding under dp attention.
++            # inside VocabParallelEmbedding under dp attention (and, with
++            # SGLANG_MUSE_REPLICATED_EMBED, the vocab-parallel all-reduce).
++            log_active("DFlash replicated draft-block embedding lookup", block_ids.numel())
+             noise_embedding = torch.nn.functional.embedding(
+                 block_ids, self._full_embed_gpu
+             )
++        elif getattr(self, "_full_embed_module", None) is not None:
++            log_active("DFlash replicated draft-block embedding lookup", block_ids.numel())
++            noise_embedding = self._full_embed_module.forward_replicated(block_ids)
+         else:
+             noise_embedding = embed_module(block_ids)
+         if self._noise_embed_scale != 1.0:

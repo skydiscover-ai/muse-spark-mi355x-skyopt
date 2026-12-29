@@ -1,0 +1,31 @@
+From 9705e6d64b14771c13f2715d151c6f414efd1568 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 05:14:04 +0000
+Subject: [PATCH 049/103] part 50: serve.json adds hicache_c80 (48 running
+ slots)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/serve.json b/serve.json
+index f8deff0c..534313a6 100644
+--- a/serve.json
++++ b/serve.json
+@@ -210,5 +210,15 @@
+       "prefill-decode-interval": "0"
+     },
+     "env": {}
++  },
++  "hicache_c80": {
++    "args": {
++      "hicache-write-policy": "write_back",
++      "max-running-requests": "48",
++      "cuda-graph-max-bs-decode": "48",
++      "stream-interval": "20",
++      "prefill-decode-interval": "0"
++    },
++    "env": {}
+   }
+ }

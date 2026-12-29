@@ -1,0 +1,44 @@
+From 73475b0d65e84c9c0eeed949b5bd25b34a8323ec Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:38 +0000
+Subject: [PATCH 103/103] part 104: serve.json kvnone_c10: B200's c10
+ settings (3 slots, prefill every 128, swa-full-tokens-ratio 0.4,
+ stream-interval 40) with collective swap, the twin, the replicated
+ embedding and the drained-wait skip
+
+Settings only (serve.json cell), exactly as measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index b15d4045..e4a33ba0 100644
+--- a/serve.json
++++ b/serve.json
+@@ -82,16 +82,17 @@
+   },
+   "kvnone_c10": {
+     "args": {
+-      "max-running-requests": "2",
+-      "cuda-graph-max-bs-decode": "2",
+-      "prefill-decode-interval": "32",
+-      "swa-full-tokens-ratio": "0.3",
+-      "schedule-policy": "shortest-prefill-first",
+-      "stream-interval": "20",
++      "max-running-requests": "3",
++      "cuda-graph-max-bs-decode": "3",
++      "prefill-decode-interval": "128",
++      "swa-full-tokens-ratio": "0.4",
++      "stream-interval": "40",
+       "spec-collective-swap": true
+     },
+     "env": {
+-      "TORCH_NCCL_TRACE_BUFFER_SIZE": "2000"
++      "SGLANG_MUSE_A16W16_TWIN": "1",
++      "SGLANG_MUSE_REPLICATED_EMBED": "1",
++      "SGLANG_MUSE_SKIP_DRAINED_SCHED_WAIT": "1"
+     }
+   },
+   "kvnone_c12": {

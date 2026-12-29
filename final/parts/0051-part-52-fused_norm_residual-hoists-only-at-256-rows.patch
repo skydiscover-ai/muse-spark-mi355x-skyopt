@@ -1,0 +1,114 @@
+From a6e4dd63833f3a19ffbbff7db9900045e87e0292 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:52 +0000
+Subject: [PATCH 051/103] part 52: fused_norm_residual hoists only at <= 256
+ rows (removes part 28's prefill FFN-boundary cost); bits unchanged
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../rocm_muse_spark/fused_norm_residual.py    | 60 ++++++++++++++-----
+ 1 file changed, 46 insertions(+), 14 deletions(-)
+
+diff --git a/sglang/srt/rocm_muse_spark/fused_norm_residual.py b/sglang/srt/rocm_muse_spark/fused_norm_residual.py
+index b5452f18..017708cc 100644
+--- a/sglang/srt/rocm_muse_spark/fused_norm_residual.py
++++ b/sglang/srt/rocm_muse_spark/fused_norm_residual.py
+@@ -49,6 +49,31 @@ def _fused_norm_residual_config(
+     return cfg["num_warps"], cfg["num_stages"], extra
+ 
+ 
++@triton.jit
++def _stream_and_gate(
++    STREAM,
++    ALPHA,
++    BETA,
++    row,
++    offs,
++    mask,
++    H: tl.constexpr,
++    USE_RESIDUAL_GATE: tl.constexpr,
++    RESIDUAL_GATE_CHANNEL_WISE: tl.constexpr,
++):
++    stream = tl.load(STREAM + row * H + offs, mask=mask, other=0.0).to(tl.float32)
++    alpha = stream
++    beta = stream
++    if USE_RESIDUAL_GATE:
++        if RESIDUAL_GATE_CHANNEL_WISE:
++            alpha = tl.load(ALPHA + offs, mask=mask, other=0.0).to(tl.float32)
++            beta = tl.load(BETA + offs, mask=mask, other=0.0).to(tl.float32)
++        else:
++            alpha = tl.load(ALPHA).to(tl.float32)
++            beta = tl.load(BETA).to(tl.float32)
++    return stream, alpha, beta
++
++
+ @fast_launch
+ @triton.jit
+ def _fused_norm_residual_triton_kernel(
+@@ -78,25 +103,23 @@ def _fused_norm_residual_triton_kernel(
+     offs = tl.arange(0, BLOCK_H)
+     mask = offs < H
+ 
+-    # Every load is issued before the first row reduction: the reductions'
+-    # cross-warp barriers would otherwise serialize each later load's latency.
+     branch = tl.load(BRANCH + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+-    stream = tl.load(STREAM + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+-    if POST_NORM_HAS_WEIGHT:
+-        post_weight = tl.load(POST_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
+-    if USE_RESIDUAL_GATE:
+-        if RESIDUAL_GATE_CHANNEL_WISE:
+-            alpha = tl.load(ALPHA + offs, mask=mask, other=0.0).to(tl.float32)
+-            beta = tl.load(BETA + offs, mask=mask, other=0.0).to(tl.float32)
+-        else:
+-            alpha = tl.load(ALPHA).to(tl.float32)
+-            beta = tl.load(BETA).to(tl.float32)
+-    if PRE_NORM_HAS_WEIGHT:
+-        pre_weight = tl.load(PRE_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
++    if M_BUCKET == 0:
++        # Up to 256 rows every load is issued before the first row reduction, whose
++        # cross-warp barrier would otherwise serialize the later loads' latency (MI355X:
++        # -0.3 us at 8-32 rows); above that the extra live registers cost occupancy.
++        stream, alpha, beta = _stream_and_gate(
++            STREAM, ALPHA, BETA, row, offs, mask, H, USE_RESIDUAL_GATE, RESIDUAL_GATE_CHANNEL_WISE
++        )
++        if PRE_NORM_HAS_WEIGHT:
++            pre_weight = tl.load(PRE_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
+ 
+     if POST_NORM_IS_INPUT_SCALE:
+         post_input = branch
+         if POST_NORM_HAS_WEIGHT:
++            post_weight = tl.load(POST_WEIGHT + offs, mask=mask, other=0.0).to(
++                tl.float32
++            )
+             post_input = (post_input * post_weight).to(tl.bfloat16).to(tl.float32)
+         post_sum_sq = tl.sum(tl.where(mask, post_input * post_input, 0.0))
+         post_rstd = tl.rsqrt(post_sum_sq / H + post_norm_eps)
+@@ -106,12 +129,19 @@ def _fused_norm_residual_triton_kernel(
+         post_rstd = tl.rsqrt(post_sum_sq / H + post_norm_eps)
+         normed_branch = branch * post_rstd
+         if POST_NORM_HAS_WEIGHT:
++            post_weight = tl.load(POST_WEIGHT + offs, mask=mask, other=0.0).to(
++                tl.float32
++            )
+             normed_branch = normed_branch * post_weight
+ 
+     # MuseSpark1x norm modules return the input dtype. Branch tensors are bf16,
+     # so preserve the native bf16 round-trip before residual add.
+     normed_branch = normed_branch.to(tl.bfloat16).to(tl.float32)
+ 
++    if M_BUCKET != 0:
++        stream, alpha, beta = _stream_and_gate(
++            STREAM, ALPHA, BETA, row, offs, mask, H, USE_RESIDUAL_GATE, RESIDUAL_GATE_CHANNEL_WISE
++        )
+     if USE_RESIDUAL_GATE:
+         new_stream = alpha * stream + beta * normed_branch
+     else:
+@@ -127,6 +157,8 @@ def _fused_norm_residual_triton_kernel(
+     pre_rstd = tl.rsqrt(pre_sum_sq / H + pre_norm_eps)
+     normed = pre_input * pre_rstd
+     if PRE_NORM_HAS_WEIGHT:
++        if M_BUCKET != 0:
++            pre_weight = tl.load(PRE_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
+         normed = normed * pre_weight
+ 
+     if PRE_NORM_BF16:

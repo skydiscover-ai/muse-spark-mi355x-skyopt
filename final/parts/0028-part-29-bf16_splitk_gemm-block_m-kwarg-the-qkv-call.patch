@@ -1,0 +1,57 @@
+From 90361034440c89efd37d477690f4b4ec07a97d18 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:23 +0000
+Subject: [PATCH 028/103] part 29: bf16_splitk_gemm block_m kwarg; the qkv
+ call uses block_m=32 above 16 rows
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/kernels/ops/attention/qk_norm_rope_cache.py | 5 ++++-
+ sglang/kernels/ops/gemm/bf16_splitk_gemm.py        | 5 +++--
+ 2 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/sglang/kernels/ops/attention/qk_norm_rope_cache.py b/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+index 731add49..2f2acdd9 100644
+--- a/sglang/kernels/ops/attention/qk_norm_rope_cache.py
++++ b/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+@@ -387,7 +387,10 @@ def qkv_proj_qk_norm_rope_cache(
+     assert cache_k.dtype == cache_v.dtype == torch.float8_e4m3fn
+     assert cache_k.is_contiguous() and cache_v.is_contiguous()
+     partials = torch.empty((8, m, 2304), device=x.device, dtype=torch.float32)
+-    bf16_splitk_gemm_partials(x, weight, partials, block_n=32, block_k=128, split_k=8)
++    # one 32-row tile above 16 rows streams the weight once instead of twice
++    bf16_splitk_gemm_partials(
++        x, weight, partials, block_n=32, block_k=128, split_k=8, block_m=16 if m <= 16 else 32
++    )
+     qo = torch.empty((m, 1024), device=x.device, dtype=torch.bfloat16)
+     ko = torch.empty((m, 128), device=x.device, dtype=torch.bfloat16)
+     vo = torch.empty_like(ko)
+diff --git a/sglang/kernels/ops/gemm/bf16_splitk_gemm.py b/sglang/kernels/ops/gemm/bf16_splitk_gemm.py
+index 3b37512b..0797e25b 100644
+--- a/sglang/kernels/ops/gemm/bf16_splitk_gemm.py
++++ b/sglang/kernels/ops/gemm/bf16_splitk_gemm.py
+@@ -49,6 +49,7 @@ def bf16_splitk_gemm_partials(
+     block_n: int,
+     block_k: int,
+     split_k: int,
++    block_m: int = 16,
+     cache: str = ".cg",
+     num_warps: int = 4,
+     num_stages: int = 2,
+@@ -56,14 +57,14 @@ def bf16_splitk_gemm_partials(
+     """Write ``partials[s] = x @ weight[:, s * K / split_k : (s + 1) * K / split_k].T`` (FP32, [split_k, M, N])."""
+     m, k = x.shape
+     n = weight.shape[0]
+-    _dense_partial[(n // block_n, triton.cdiv(m, 16), split_k)](
++    _dense_partial[(n // block_n, triton.cdiv(m, block_m), split_k)](
+         x,
+         weight,
+         partials,
+         m,
+         n,
+         k,
+-        16,
++        block_m,
+         block_n,
+         block_k,
+         split_k,

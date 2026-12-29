@@ -1,0 +1,343 @@
+From 474dd9b69b051009b248be531cd220c9c965a074 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:37 +0000
+Subject: [PATCH 095/103] part 96: twin: a16w16 O projection and DFlash draft
+ down at 8-32 rows from a tile-contiguous weight copy (default off)
+
+Code, default off (env switch); bit-exact gate passed with the switch on; byte-identical behavior with it off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ops/gemm/bf16_tiled_small_m_gemm.py       | 56 +++++++++++
+ sglang/srt/environ.py                         |  4 +
+ sglang/srt/layers/quantization/unquant.py     | 48 +++++++--
+ sglang/srt/rocm_muse_spark/model.py           |  8 ++
+ .../ops/muse_spark/test_muse_a16w16_twin.py   | 99 +++++++++++++++++++
+ 5 files changed, 208 insertions(+), 7 deletions(-)
+ create mode 100644 test/registered/kernels/ops/muse_spark/test_muse_a16w16_twin.py
+
+diff --git a/sglang/kernels/ops/gemm/bf16_tiled_small_m_gemm.py b/sglang/kernels/ops/gemm/bf16_tiled_small_m_gemm.py
+index 3ed99a43..64c52b0d 100644
+--- a/sglang/kernels/ops/gemm/bf16_tiled_small_m_gemm.py
++++ b/sglang/kernels/ops/gemm/bf16_tiled_small_m_gemm.py
+@@ -38,6 +38,19 @@ LAUNCH = {
+ }
+ 
+ 
++# Exact twins of the aiter Triton a16w16 GEMM (BLOCK_K 256, NUM_KSPLIT 1, MFMA nonkdim 16: one in-order K chain per
++# output) from the same tile-contiguous copy, at decode / verify widths where they beat it: (N, K) -> (warps, stages),
++# the copy's (BN, BK) from LAYOUT. Same products and K order as the served kernel, so byte-identical; the caller proves
++# it per (M, N, K) on the serving device before use. MI355X, cold weights, graph medians (us, served -> twin):
++# O projection 8192 x 1024 at 8 / 16 / 24 / 32 rows 4.92 -> 4.35 / 4.75 -> 4.45 / 5.29 -> 4.63 / 4.93 -> 4.76; the
++# DFlash draft down 8192 x 3584 10.84 -> 10.29 / 10.91 -> 10.49 / 11.91 -> 10.99 / 11.89 -> 11.59.
++TWIN = {
++    (8192, 1024): (4, 3),
++    (8192, 3584): (4, 3),
++}
++TWIN_ROWS = (8, 16, 24, 32)
++
++
+ @triton.jit
+ def _tiled_partial(
+     X,
+@@ -116,6 +129,49 @@ def tiled_gemm_applies(x: torch.Tensor, tiled) -> bool:
+     return (n, k, _bm(x.shape[0])) in LAUNCH
+ 
+ 
++def prepare_twin_weight(weight: torch.Tensor):
++    """Tile-contiguous copy of a [N, K] BF16 weight for the a16w16 twin, or None when the shape has no twin."""
++    if tuple(weight.shape) not in TWIN:
++        return None
++    return prepare_tiled_weight(weight)
++
++
++def twin_gemm_applies(x: torch.Tensor, twin) -> bool:
++    """Whether ``twin_gemm(x, twin, ...)`` covers these operands (a measured decode / verify width)."""
++    return (
++        twin is not None
++        and x.dim() == 2
++        and x.is_contiguous()
++        and x.dtype == torch.bfloat16
++        and x.shape[0] in TWIN_ROWS
++        and (twin.shape[0] * twin.shape[2], twin.shape[1] * twin.shape[3]) in TWIN
++    )
++
++
++def twin_gemm(x: torch.Tensor, twin: torch.Tensor, n: int, k: int) -> torch.Tensor:
++    """``x @ W.T`` (BF16 out) in one pass over K (no split), from the tile-contiguous copy of ``W [n, k]``."""
++    m = x.shape[0]
++    bn, bk = LAYOUT[(n, k)]
++    warps, stages = TWIN[(n, k)]
++    y = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
++    _tiled_partial[(n // bn, 1)](
++        x,
++        twin,
++        y,
++        m,
++        n,
++        k,
++        _bm(m),
++        bn,
++        bk,
++        1,
++        num_warps=warps,
++        num_stages=stages,
++        matrix_instr_nonkdim=16,
++    )
++    return y
++
++
+ def tiled_gemm(x: torch.Tensor, tiled: torch.Tensor, n: int, k: int) -> torch.Tensor:
+     """``x @ W.T`` (BF16 out) from the tile-contiguous copy of ``W [n, k]``."""
+     m = x.shape[0]
+diff --git a/sglang/srt/environ.py b/sglang/srt/environ.py
+index 9a6f5714..ccbe4a9c 100644
+--- a/sglang/srt/environ.py
++++ b/sglang/srt/environ.py
+@@ -1920,6 +1920,10 @@ class Envs:
+     SGLANG_MUSE_FUSED_QKV_CACHE = EnvBool(True)
+     SGLANG_MUSE_QK_ROPE_CACHE = EnvBool(True)
+     SGLANG_MUSE_FUSED_UNPOOL_BOUNDARY = EnvBool(True)
++    # The attention O projection and the DFlash draft down at 8-32 rows from a tile-contiguous weight copy (the
++    # aiter Triton a16w16 kernel's exact twin, warm-up byte-identity probe per width). Costs 1.42 GB per rank; off
++    # by default, set per cell.
++    SGLANG_MUSE_A16W16_TWIN = EnvBool(False)
+     SGLANG_MUSE_COMPACT_A4_VERIFY = EnvBool(True)
+     SGLANG_MUSE_A4W4_MOE = EnvBool(True)
+     SGLANG_MUSE_PREFILL_SP = EnvBool(True)
+diff --git a/sglang/srt/layers/quantization/unquant.py b/sglang/srt/layers/quantization/unquant.py
+index 2dc5ff27..fa8fbd05 100644
+--- a/sglang/srt/layers/quantization/unquant.py
++++ b/sglang/srt/layers/quantization/unquant.py
+@@ -50,7 +50,7 @@ from sglang.srt.utils import (
+     set_weight_attrs,
+     use_intel_amx_backend,
+ )
+-from sglang.srt.utils.active_log import log_active
++from sglang.srt.utils.active_log import log_active, log_once, seen as _proof_seen
+ from sglang.srt.utils.custom_op import register_custom_op
+ 
+ if TYPE_CHECKING:
+@@ -83,8 +83,11 @@ if _use_aiter:
+ if _is_gfx95:
+     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+         prepare_tiled_weight,
++        prepare_twin_weight,
+         tiled_gemm,
+         tiled_gemm_applies,
++        twin_gemm,
++        twin_gemm_applies,
+     )
+     from sglang.kernels.ops.gemm.verify_width_gemm import (
+         gemm_pick_is_exact,
+@@ -105,20 +108,25 @@ _A16W16_TRITON_NARROW_K_MAX_M = 512
+ #   made in process_weights_after_loading;
+ # * exact (M, N, K) GEMMs routed to the aiter Triton a16w16 kernel (wide K, where
+ #   the tuned table's pick for the padded M is slower);
+-# * exact (M, N, K) tiles for that kernel in place of its default config.
++# * exact (M, N, K) tiles for that kernel in place of its default config;
++# * weight shapes (N, K) whose decode / verify widths may run that kernel's exact
++#   twin from a tile-contiguous copy (twin_gemm; proven byte-identical per width).
+ _gfx950_tiled_weight_shapes: set = set()
++_gfx950_twin_weight_shapes: set = set()
+ _gfx950_triton_a16w16_shapes: set = set()
+ _gfx950_triton_a16w16_tiles: dict = {}
+ 
+ 
+ def register_gfx950_unquantized_gemm_shapes(
+-    *, tiled_weights=(), triton_a16w16=(), triton_a16w16_tiles=None
++    *, tiled_weights=(), triton_a16w16=(), triton_a16w16_tiles=None, twin_weights=()
+ ) -> None:
+     """Opt (N, K) weight shapes into the tiled small-M GEMM, exact (M, N, K)
+-    shapes into the aiter Triton a16w16 GEMM, and exact (M, N, K) shapes of that
+-    kernel into a registered tile, for every unquantized linear layer loaded
+-    afterwards in this process. No effect off gfx950."""
++    shapes into the aiter Triton a16w16 GEMM, exact (M, N, K) shapes of that
++    kernel into a registered tile, and (N, K) weight shapes into that kernel's
++    exact twin, for every unquantized linear layer loaded afterwards in this
++    process. No effect off gfx950."""
+     _gfx950_tiled_weight_shapes.update(tuple(s) for s in tiled_weights)
++    _gfx950_twin_weight_shapes.update(tuple(s) for s in twin_weights)
+     _gfx950_triton_a16w16_shapes.update(tuple(s) for s in triton_a16w16)
+     if _is_gfx95 and _use_aiter:
+         for (m, n, k), tile in (triton_a16w16_tiles or {}).items():
+@@ -156,7 +164,7 @@ def _resolved_aiter_gemm(layer: torch.nn.Module, x: torch.Tensor) -> Callable[[t
+     if _is_gfx95 and width_gemm_applies(x, weight):
+         fn = lambda t: width_gemm(t, weight)  # noqa: E731
+     elif _is_gfx95 and _prefer_triton_a16w16(x, weight):
+-        fn = _triton_a16w16_pick(x, weight)
++        fn = _twin_pick(layer, x, weight) or _triton_a16w16_pick(x, weight)
+     else:
+         fn = resolve_tgemm(x.shape[0], weight, x.dtype) or (
+             lambda t: tgemm.mm(t, weight, None, otype=t.dtype)  # noqa: E731
+@@ -166,6 +174,22 @@ def _resolved_aiter_gemm(layer: torch.nn.Module, x: torch.Tensor) -> Callable[[t
+     return fn
+ 
+ 
++def _twin_pick(layer: torch.nn.Module, x: torch.Tensor, weight: torch.Tensor):
++    """The a16w16 kernel's exact twin from the layer's tile-contiguous copy where it covers x and its warm-up probe
++    (gemm_pick_is_exact against the kernel's default config, which the registered tiles also match) shows the same
++    bytes on this device; else None (the served pick stays)."""
++    twin = layer.__dict__.get("small_m_twin_weight")
++    if not twin_gemm_applies(x, twin):
++        return None
++    n, k = weight.shape
++    pick = lambda t, w: twin_gemm(t, twin, n, k)  # noqa: E731
++    if not gemm_pick_is_exact(x, weight, x.dtype, pick, _triton_a16w16, "a16w16_twin"):
++        return None
++    if not _proof_seen("a16w16_twin"):  # one-time path-active line (integration log)
++        log_once("a16w16_twin", "a16w16 tile-contiguous twin ACTIVE: N=%d K=%d M=%d", n, k, x.shape[0])
++    return lambda t: twin_gemm(t, twin, n, k)
++
++
+ def _prefer_triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> bool:
+     """Return whether the Triton BF16 path supports this decode shape."""
+     if x.dim() != 2 or weight.dim() != 2:
+@@ -656,6 +680,16 @@ class UnquantizedLinearMethod(LinearMethodBase):
+         ):
+             # Remade on every weight load, from the loaded values.
+             layer.small_m_tiled_weight = prepare_tiled_weight(layer.weight.data)
++        if (
++            _is_gfx95
++            and _use_aiter
++            and _gfx950_twin_weight_shapes
++            and type(layer.weight.data) is torch.Tensor
++            and layer.weight.dtype == torch.bfloat16
++            and tuple(layer.weight.shape) in _gfx950_twin_weight_shapes
++        ):
++            # A second, tile-contiguous copy (the served weight stays for every other width); remade on every load.
++            layer.__dict__["small_m_twin_weight"] = prepare_twin_weight(layer.weight.data)
+ 
+     def apply(
+         self,
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index a26a3b6f..e6e6d414 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -474,6 +474,13 @@ _A16W16_TILES = {
+     (8, 8192, 1024): _a16w16_tile(16, 16),
+     (16, 8192, 1024): _a16w16_tile(16, 32),
+ }
++# With SGLANG_MUSE_A16W16_TWIN (off by default): the attention O projection (8192 x 1024: target and draft) and the
++# DFlash draft down (8192 x 3584) at 8-32 rows run
++# the a16w16 kernel's exact twin from a tile-contiguous weight copy (bf16_tiled_small_m_gemm.TWIN), per width only where
++# its warm-up probe matches the kernel's default config byte for byte. MI355X per call: O -0.57 / -0.30 / -0.66 / -0.18
++# us, down -0.55 / -0.42 / -0.92 / -0.30 us at 8 / 16 / 24 / 32 rows. Costs one extra copy per layer (62 x 16.8 MB
++# target O + 5 x 16.8 MB draft O + 5 x 58.7 MB draft down = 1.42 GB per rank).
++_A16W16_TWIN_WEIGHTS = ((8192, 1024), (8192, 3584))
+ # Unpooler GEMM fused with the next FFN boundary's norms at decode / verify widths.
+ _FUSED_UNPOOL_BOUNDARY = envs.SGLANG_MUSE_FUSED_UNPOOL_BOUNDARY.get()
+ # TP8 verify widths of 80+ rows: each rank computes its shard of the replicated pooler
+@@ -2265,6 +2272,7 @@ class MuseSparkTextForCausalLM(nn.Module):
+         register_gfx950_unquantized_gemm_shapes(
+             triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS,
+             triton_a16w16_tiles=_A16W16_TILES,
++            twin_weights=_A16W16_TWIN_WEIGHTS if envs.SGLANG_MUSE_A16W16_TWIN.get() else (),
+         )
+         if getattr(config, "inference_moe_w13_interleaved", False):
+             raise ValueError("Interleaved expert checkpoints are not supported")
+diff --git a/test/registered/kernels/ops/muse_spark/test_muse_a16w16_twin.py b/test/registered/kernels/ops/muse_spark/test_muse_a16w16_twin.py
+new file mode 100644
+index 00000000..8283865a
+--- /dev/null
++++ b/test/registered/kernels/ops/muse_spark/test_muse_a16w16_twin.py
+@@ -0,0 +1,99 @@
++"""ROCm Muse Spark: the aiter Triton a16w16 kernel's exact twin (tile-contiguous copy, bf16_tiled_small_m_gemm.TWIN).
++
++For the registered weight shapes (the attention O projection 8192 x 1024 and the DFlash draft down 8192 x 3584) at the
++twin's widths, UnquantizedLinearMethod.apply (ROCm Muse Spark dispatch replay) must return the same bytes as the
++kernel's default config, eager and graph-captured, and must use the twin there; other widths keep the served pick.
++"""
++
++import pytest
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=60, stage="jit-kernel-unit", runner_config="amd")
++
++_GPU = torch.cuda.is_available() and torch.version.hip is not None
++pytestmark = pytest.mark.skipif(not _GPU, reason="needs a ROCm GPU")
++_SHAPES = ((8192, 1024), (8192, 3584))
++_TWIN_WIDTHS = (8, 16, 24, 32)
++_OTHER_WIDTHS = (40, 64)
++
++
++@pytest.fixture(scope="module")
++def unquant():
++    import os
++
++    os.environ.setdefault("SGLANG_ENABLE_MUSE_SPARK_ROCM_PATHS", "1")
++    os.environ.setdefault("SGLANG_USE_AITER", "1")
++    from sglang.srt.layers.quantization import unquant as U
++    from sglang.srt.rocm_muse_spark.model import (
++        _A16W16_TILES,
++        _A16W16_TWIN_WEIGHTS,
++        _DRAFT_TRITON_A16W16_GEMMS,
++    )
++
++    if not (U._is_gfx95 and U._use_aiter):
++        pytest.skip("gfx950 + aiter only")
++    U.register_gfx950_unquantized_gemm_shapes(
++        triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS,
++        triton_a16w16_tiles=_A16W16_TILES,
++        twin_weights=_A16W16_TWIN_WEIGHTS,
++    )
++    return U
++
++
++def _layer(U, n, k, seed):
++    torch.manual_seed(seed)
++    layer = torch.nn.Module()
++    layer.weight = torch.nn.Parameter(
++        (torch.randn(n, k, device="cuda") * 0.02).to(torch.bfloat16), requires_grad=False
++    )
++    method = U.UnquantizedLinearMethod()
++    method.process_weights_after_loading(layer)
++    return layer, method
++
++
++@pytest.mark.parametrize("n,k", _SHAPES)
++def test_copy_made(unquant, n, k):
++    layer, _ = _layer(unquant, n, k, 0)
++    twin = layer.__dict__.get("small_m_twin_weight")
++    assert twin is not None and twin.numel() == n * k
++
++
++@pytest.mark.parametrize("n,k", _SHAPES)
++@pytest.mark.parametrize("m", _TWIN_WIDTHS)
++def test_twin_bytes_eager_and_graph(unquant, n, k, m):
++    U = unquant
++    layer, method = _layer(U, n, k, m)
++    w = layer.weight
++    for d in range(6):
++        torch.manual_seed(100 + d)
++        x = torch.randn(m, k, device="cuda").to(torch.bfloat16)
++        ref = U._triton_a16w16(x, w)
++        out = method.apply(layer, x)
++        assert torch.equal(out, ref), (m, d)
++    assert U._twin_pick(layer, x, w) is not None, "twin not taken at a twin width"
++    x = torch.randn(m, k, device="cuda").to(torch.bfloat16)
++    method.apply(layer, x)  # warm-up decides the probe outside capture
++    g = torch.cuda.CUDAGraph()
++    s = torch.cuda.Stream()
++    s.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(s):
++        method.apply(layer, x)
++    torch.cuda.current_stream().wait_stream(s)
++    with torch.cuda.graph(g):
++        y = method.apply(layer, x)
++    for d in range(3):
++        x.copy_(torch.randn(m, k, device="cuda").to(torch.bfloat16))
++        g.replay()
++        torch.cuda.synchronize()
++        assert torch.equal(y, U._triton_a16w16(x, w)), (m, d)
++
++
++@pytest.mark.parametrize("n,k", _SHAPES)
++@pytest.mark.parametrize("m", _OTHER_WIDTHS)
++def test_other_widths_keep_served(unquant, n, k, m):
++    U = unquant
++    layer, _ = _layer(U, n, k, 7)
++    x = torch.randn(m, k, device="cuda").to(torch.bfloat16)
++    assert U._twin_pick(layer, x, layer.weight) is None

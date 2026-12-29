@@ -1,0 +1,26 @@
+From 3f907a06ba50bcd3924a6471f7ae1a1e6bb37b27 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 22:50:41 +0000
+Subject: [PATCH 041/103] part 42: serve.json kvnone_c20
+ prefill-decode-interval 48 and swa-full-tokens-ratio 0.4
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index dc739e02..8da1d478 100644
+--- a/serve.json
++++ b/serve.json
+@@ -121,8 +121,8 @@
+     "args": {
+       "max-running-requests": "6",
+       "cuda-graph-max-bs-decode": "6",
+-      "prefill-decode-interval": "0",
+-      "swa-full-tokens-ratio": "0.3",
++      "prefill-decode-interval": "48",
++      "swa-full-tokens-ratio": "0.4",
+       "schedule-policy": "shortest-prefill-first",
+       "stream-interval": "20",
+       "spec-collective-swap": true

@@ -1,0 +1,5 @@
+muse-spark-mi355x-skyopt
+
+This repository contains code derived from SGLang (https://github.com/sgl-project/sglang),
+Copyright 2023-2024 SGLang Team, licensed under the Apache License, Version 2.0:
+the patches under final/parts/, and the applied SGLang tree (source/) in the release archive.

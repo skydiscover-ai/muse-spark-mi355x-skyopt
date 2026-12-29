@@ -1,0 +1,29 @@
+From b1849226488d82f7509d09429134e134f51d8067 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sat, 7 Nov 2026 13:33:36 +0000
+Subject: [PATCH 092/103] part 93: serve.json hicache_c80: 48 running slots,
+ prefill every step, stream-interval 40 with incremental streaming output
+
+Settings only (serve.json cell), exactly as measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ serve.json | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/serve.json b/serve.json
+index 6fb08e38..e0d92fbd 100644
+--- a/serve.json
++++ b/serve.json
+@@ -221,8 +221,9 @@
+       "hicache-write-policy": "write_back",
+       "max-running-requests": "48",
+       "cuda-graph-max-bs-decode": "48",
+-      "stream-interval": "20",
+-      "prefill-decode-interval": "0"
++      "stream-interval": "40",
++      "prefill-decode-interval": "0",
++      "incremental-streaming-output": true
+     },
+     "env": {}
+   },

@@ -1,0 +1,142 @@
+From fb7b9dbfbf3ff0d3b4d6d8af1a91e99a5b13a469 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:54 +0000
+Subject: [PATCH 060/103] part 61: first-layer fused norm path (embed norm,
+ residual cast and pre-norm in one launch)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../rocm_muse_spark/fused_norm_residual.py    | 55 +++++++++++++++++++
+ sglang/srt/rocm_muse_spark/model.py           | 33 +++++++++--
+ 2 files changed, 83 insertions(+), 5 deletions(-)
+
+diff --git a/sglang/srt/rocm_muse_spark/fused_norm_residual.py b/sglang/srt/rocm_muse_spark/fused_norm_residual.py
+index 017708cc..aeed2a1c 100644
+--- a/sglang/srt/rocm_muse_spark/fused_norm_residual.py
++++ b/sglang/srt/rocm_muse_spark/fused_norm_residual.py
+@@ -172,6 +172,61 @@ def _fused_norm_residual_triton_kernel(
+ # ---------------------------------------------------------------------------
+ # JIT compilation for the CUDA C kernel
+ # ---------------------------------------------------------------------------
++@triton.jit
++def _embed_pre_norm_kernel(
++    EMB,
++    STREAM_OUT,
++    OUTPUT,
++    PRE_WEIGHT,
++    embed_norm_eps,
++    pre_norm_eps,
++    H: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++):
++    # embed_norm (weightless, bf16 out) -> fp32 residual stream -> first layer's pre-norm (the boundary kernel's
++    # pre-norm arithmetic, PRE_NORM_BF16 off) -> bf16 attention input. Loads first, then the two row reductions.
++    row = tl.program_id(0).to(tl.int64)
++    offs = tl.arange(0, BLOCK_H)
++    mask = offs < H
++    pre_weight = tl.load(PRE_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
++    x = tl.load(EMB + row * H + offs, mask=mask, other=0.0).to(tl.float32)
++    rstd = tl.rsqrt(tl.sum(tl.where(mask, x * x, 0.0)) / H + embed_norm_eps)
++    stream = (x * rstd).to(tl.bfloat16).to(tl.float32)
++    tl.store(STREAM_OUT + row * H + offs, stream, mask=mask)
++    pre_rstd = tl.rsqrt(tl.sum(tl.where(mask, stream * stream, 0.0)) / H + pre_norm_eps)
++    tl.store(OUTPUT + row * H + offs, (stream * pre_rstd * pre_weight).to(tl.bfloat16), mask=mask)
++
++
++def embed_pre_norm(
++    emb: torch.Tensor, embed_norm, pre_norm
++) -> tuple[torch.Tensor, torch.Tensor] | None:
++    """``(stream, attn_input)`` of the model prologue in one launch, or None when it does not apply:
++    ``stream = embed_norm(emb).to(float32)``, ``attn_input = pre_norm(stream).to(bfloat16)``."""
++    if not (
++        emb.dtype == torch.bfloat16
++        and emb.dim() == 2
++        and emb.shape[0] > 0
++        and emb.is_contiguous()
++        and not embed_norm.has_weight
++        and pre_norm.has_weight
++        and type(pre_norm) is not MuseSpark1xRMSNormWithInputScale
++        and embed_norm.hidden_size == pre_norm.hidden_size == emb.shape[1]
++    ):
++        return None
++    weight = pre_norm._get_effective_weight()
++    if not weight.is_contiguous():
++        return None
++    m, h = emb.shape
++    stream = torch.empty((m, h), dtype=torch.float32, device=emb.device)
++    output = torch.empty((m, h), dtype=torch.bfloat16, device=emb.device)
++    # one program per row; 16 warps measured best at 8-64 rows (8192 hidden)
++    _embed_pre_norm_kernel[(m,)](
++        emb, stream, output, weight, embed_norm.eps, pre_norm.eps, h, triton.next_power_of_2(h),
++        num_warps=16,
++    )  # fmt: skip
++    return stream, output
++
++
+ class FusedPostNormResidualPreNorm(BaseFusedOp):
+     """Fuses: post_norm(branch) + residual_add(stream, normed) + pre_norm(new_stream).
+ 
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index 5c18b05e..db729d1b 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -100,7 +100,10 @@ from sglang.srt.rocm_muse_spark.expert_replicas import (
+ from sglang.srt.rocm_muse_spark.fp4_moe import MuseSpark1xFp4Experts
+ from sglang.srt.rocm_muse_spark.fused_muse_spark_routing import FusedMuseSparkRouting
+ from sglang.srt.rocm_muse_spark.fused_norm_gate import FusedRMSNormGate
+-from sglang.srt.rocm_muse_spark.fused_norm_residual import FusedPostNormResidualPreNorm
++from sglang.srt.rocm_muse_spark.fused_norm_residual import (
++    FusedPostNormResidualPreNorm,
++    embed_pre_norm,
++)
+ from sglang.srt.rocm_muse_spark.layers import (
+     MuseSpark1xNormPreservingResidualConnection,
+     MuseSpark1xRMSNorm,
+@@ -2093,9 +2096,24 @@ class MuseSpark1xModel(nn.Module):
+         hidden_states = (
+             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+         )
+-        if input_embeds is None and self.embed_norm is not None:
+-            hidden_states = self.embed_norm(hidden_states)
+-        stream = hidden_states.to(self.residual_dtype)
++        # embed_norm, the residual cast and the first layer's pre-norm in one launch
++        prologue = (
++            embed_pre_norm(
++                hidden_states, self.embed_norm, self.layers[0].self_attn.pre_attn_norm
++            )
++            if input_embeds is None
++            and self.embed_norm is not None
++            and self._ffn_boundaries is not None
++            and self.residual_dtype == torch.float32
++            else None
++        )
++        if prologue is not None:
++            stream, first_attn_input = prologue
++        else:
++            if input_embeds is None and self.embed_norm is not None:
++                hidden_states = self.embed_norm(hidden_states)
++            stream = hidden_states.to(self.residual_dtype)
++            first_attn_input = None
+         # DFLASH draft context: the residual stream after each listed layer, read
+         # in operator dtype (bf16) like the CUDA model does (cast on the copy into the
+         # pack), packed [tokens, K * hidden]
+@@ -2109,13 +2127,18 @@ class MuseSpark1xModel(nn.Module):
+             sp = sp_shape(forward_batch, stream.shape[0])
+             if sp is not None:
+                 stream = sp_shard(stream, sp)
++                first_attn_input = None  # recomputed on the shard
+         if sp is None:
+             aux_hidden_states = AuxHiddenStatePacker.for_batch(
+                 forward_batch, num_captures, dtype=torch.bfloat16
+             )
+         if self._ffn_boundaries is not None and stream.shape[0] > 0:
+             final_pre_norm_dtype = torch.bfloat16
+-            attn_input = self.layers[0].self_attn_input_norm(stream)
++            attn_input = (
++                first_attn_input
++                if first_attn_input is not None
++                else self.layers[0].self_attn_input_norm(stream)
++            )
+             last = len(self.layers) - 1
+             # Verify rows: every layer writes a fresh stream tensor and none is written again, so the captures are
+             # packed together after the last layer (one launch instead of one copy each).

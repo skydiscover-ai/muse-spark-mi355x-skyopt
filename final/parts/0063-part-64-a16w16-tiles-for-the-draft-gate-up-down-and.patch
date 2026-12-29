@@ -1,0 +1,187 @@
+From 564849493a12445db6d92a5466717a9f0fd657eb Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Wed, 4 Nov 2026 16:41:54 +0000
+Subject: [PATCH 063/103] part 64: a16w16 tiles for the draft gate/up/down
+ and O projection at decode widths, warm-up byte-identity gated
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/kernels/ops/gemm/verify_width_gemm.py | 25 +++++++++-----
+ sglang/srt/layers/quantization/unquant.py    | 36 ++++++++++++++++----
+ sglang/srt/rocm_muse_spark/model.py          | 33 +++++++++++++++++-
+ 3 files changed, 79 insertions(+), 15 deletions(-)
+
+diff --git a/sglang/kernels/ops/gemm/verify_width_gemm.py b/sglang/kernels/ops/gemm/verify_width_gemm.py
+index 4dc43712..9b7fc158 100644
+--- a/sglang/kernels/ops/gemm/verify_width_gemm.py
++++ b/sglang/kernels/ops/gemm/verify_width_gemm.py
+@@ -181,21 +181,21 @@ def width_gemm(
+ _EXACT: dict = {}
+ 
+ 
+-def width_gemm_is_exact(x, weight, out_dtype, reference, site: str) -> bool:
+-    """Whether the width-table pick for this weight shape, output dtype and row count is byte-identical to
+-    ``reference(x, weight)`` (the call site's default path) on this device: some picks keep the default kernel's
+-    summation order with a faster schedule (class E), the others reorder it (class R). Decided once per key on a
+-    random probe, outside graph capture (the graph runner's eager warm-up reaches every captured width first);
+-    an undecided key under capture answers False, so the default path is what gets captured."""
++def gemm_pick_is_exact(x, weight, out_dtype, pick, reference, site: str) -> bool:
++    """Whether ``pick(x, weight)`` is byte-identical to ``reference(x, weight)`` (the call site's default path) for
++    this weight shape, output dtype and row count on this device: some picks keep the default kernel's summation
++    order with a faster schedule (class E), the others reorder it (class R). Decided once per key on a random probe,
++    outside graph capture (the graph runner's eager warm-up reaches every captured width first); an undecided key
++    under capture answers False, so the default path is what gets captured."""
+     key = (site, *weight.shape, _OUT.get(out_dtype), x.shape[0])
+     exact = _EXACT.get(key)
+     if exact is not None:
+         return exact
+-    if torch.cuda.is_current_stream_capturing() or not width_gemm_applies(x, weight, out_dtype):
++    if torch.cuda.is_current_stream_capturing():
+         return False
+     gen = torch.Generator(device=x.device).manual_seed(x.shape[0])
+     probe = torch.randn(x.shape, generator=gen, device=x.device).to(x.dtype)
+-    exact = torch.equal(width_gemm(probe, weight, out_dtype), reference(probe, weight))
++    exact = torch.equal(pick(probe, weight), reference(probe, weight))
+     _EXACT[key] = exact
+     log_once(
+         ("width_gemm_is_exact",) + key,
+@@ -204,3 +204,12 @@ def width_gemm_is_exact(x, weight, out_dtype, reference, site: str) -> bool:
+         "byte-identical to the default path, ACTIVE" if exact else "not byte-identical, default path kept",
+     )
+     return exact
++
++
++def width_gemm_is_exact(x, weight, out_dtype, reference, site: str) -> bool:
++    """``gemm_pick_is_exact`` for this shape's width-table pick (False where the table has none)."""
++    if not width_gemm_applies(x, weight, out_dtype):
++        return False
++    return gemm_pick_is_exact(
++        x, weight, out_dtype, lambda t, w: width_gemm(t, w, out_dtype), reference, site
++    )
+diff --git a/sglang/srt/layers/quantization/unquant.py b/sglang/srt/layers/quantization/unquant.py
+index 9c0d2545..2dc5ff27 100644
+--- a/sglang/srt/layers/quantization/unquant.py
++++ b/sglang/srt/layers/quantization/unquant.py
+@@ -75,6 +75,7 @@ _is_gfx95 = _is_hip and is_gfx95_supported()
+ if _use_aiter:
+     from aiter.ops.shuffle import shuffle_weight
+     from aiter.ops.triton.gemm_a16w16 import gemm_a16w16 as _aiter_triton_a16w16
++    from aiter.ops.triton.utils.gemm_config_utils import compute_splitk_params
+     from aiter.tuned_gemm import tgemm
+ 
+     from sglang.kernels.ops.gemm.resolved_a16w16 import resolve_tgemm
+@@ -86,6 +87,7 @@ if _is_gfx95:
+         tiled_gemm_applies,
+     )
+     from sglang.kernels.ops.gemm.verify_width_gemm import (
++        gemm_pick_is_exact,
+         width_gemm,
+         width_gemm_applies,
+     )
+@@ -102,19 +104,41 @@ _A16W16_TRITON_NARROW_K_MAX_M = 512
+ # * weight shapes (N, K) whose 17..64-row GEMMs run from a tile-contiguous copy
+ #   made in process_weights_after_loading;
+ # * exact (M, N, K) GEMMs routed to the aiter Triton a16w16 kernel (wide K, where
+-#   the tuned table's pick for the padded M is slower).
++#   the tuned table's pick for the padded M is slower);
++# * exact (M, N, K) tiles for that kernel in place of its default config.
+ _gfx950_tiled_weight_shapes: set = set()
+ _gfx950_triton_a16w16_shapes: set = set()
++_gfx950_triton_a16w16_tiles: dict = {}
+ 
+ 
+ def register_gfx950_unquantized_gemm_shapes(
+-    *, tiled_weights=(), triton_a16w16=()
++    *, tiled_weights=(), triton_a16w16=(), triton_a16w16_tiles=None
+ ) -> None:
+-    """Opt (N, K) weight shapes into the tiled small-M GEMM and exact (M, N, K)
+-    shapes into the aiter Triton a16w16 GEMM for every unquantized linear layer
+-    loaded afterwards in this process. No effect off gfx950."""
++    """Opt (N, K) weight shapes into the tiled small-M GEMM, exact (M, N, K)
++    shapes into the aiter Triton a16w16 GEMM, and exact (M, N, K) shapes of that
++    kernel into a registered tile, for every unquantized linear layer loaded
++    afterwards in this process. No effect off gfx950."""
+     _gfx950_tiled_weight_shapes.update(tuple(s) for s in tiled_weights)
+     _gfx950_triton_a16w16_shapes.update(tuple(s) for s in triton_a16w16)
++    if _is_gfx95 and _use_aiter:
++        for (m, n, k), tile in (triton_a16w16_tiles or {}).items():
++            _gfx950_triton_a16w16_tiles[(m, n, k)] = compute_splitk_params(dict(tile), k)
++
++
++def _triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    return _aiter_triton_a16w16(x, weight, None, dtype=x.dtype)
++
++
++def _triton_a16w16_pick(x: torch.Tensor, weight: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
++    """The registered tile for this (M, N, K) where it computes the default config's exact bytes on this device
++    (same BLOCK_SIZE_K, NUM_KSPLIT and MFMA shape: the same K-chain under another tiling and schedule), else the
++    default config."""
++    tile = _gfx950_triton_a16w16_tiles.get((x.shape[0], *weight.shape))
++    if tile is not None:
++        pick = lambda t, w: _aiter_triton_a16w16(t, w, None, dtype=t.dtype, config=tile)  # noqa: E731
++        if gemm_pick_is_exact(x, weight, x.dtype, pick, _triton_a16w16, "triton_a16w16"):
++            return lambda t: pick(t, weight)
++    return lambda t: _triton_a16w16(t, weight)
+ 
+ 
+ def _resolved_aiter_gemm(layer: torch.nn.Module, x: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
+@@ -132,7 +156,7 @@ def _resolved_aiter_gemm(layer: torch.nn.Module, x: torch.Tensor) -> Callable[[t
+     if _is_gfx95 and width_gemm_applies(x, weight):
+         fn = lambda t: width_gemm(t, weight)  # noqa: E731
+     elif _is_gfx95 and _prefer_triton_a16w16(x, weight):
+-        fn = lambda t: _aiter_triton_a16w16(t, weight, None, dtype=t.dtype)  # noqa: E731
++        fn = _triton_a16w16_pick(x, weight)
+     else:
+         fn = resolve_tgemm(x.shape[0], weight, x.dtype) or (
+             lambda t: tgemm.mm(t, weight, None, otype=t.dtype)  # noqa: E731
+diff --git a/sglang/srt/rocm_muse_spark/model.py b/sglang/srt/rocm_muse_spark/model.py
+index db729d1b..a26a3b6f 100644
+--- a/sglang/srt/rocm_muse_spark/model.py
++++ b/sglang/srt/rocm_muse_spark/model.py
+@@ -444,6 +444,36 @@ _DRAFT_TRITON_A16W16_GEMMS = tuple(
+     for n, k in ((7168, 8192), (8192, 3584))
+     for m in range(1, _DRAFT_TRITON_A16W16_MAX_M + 1)
+ )
++
++
++def _a16w16_tile(block_m, block_n, waves_per_eu=0):
++    # BLOCK_SIZE_K 256, NUM_KSPLIT 1 and MFMA nonkdim 16 as in aiter's gfx950 default configs at these widths: the
++    # same in-order K-chain per output, so only the tiling and schedule differ.
++    return {
++        "BLOCK_SIZE_M": block_m, "BLOCK_SIZE_N": block_n, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 1,
++        "num_warps": 4, "num_stages": 3, "waves_per_eu": waves_per_eu, "matrix_instr_nonkdim": 16,
++        "cache_modifier": ".cg", "NUM_KSPLIT": 1,
++    }
++
++
++# aiter Triton a16w16 tiles at decode / verify widths for the draft gate/up (7168 x 8192) and down (8192 x 3584)
++# and the attention O projection (8192 x 1024: the draft's and the target's). Cold-weight graph medians on MI355X
++# against aiter's default config (node-2 lanes, w19 eretile1-2 / val1): gate/up 30.9 -> 21.9 / 24.1 -> 21.9 /
++# 29.8 -> 28.6 / 29.9 -> 28.2 us at 8 / 16 / 56 / 64 rows, down 15.9 -> 11.6 / 12.7 -> 11.7 / 16.1 -> 15.7 /
++# 15.8 -> 15.1, O 5.8 -> 5.1 / 5.1 -> 4.9; at the other captured widths the default is as fast. Each tile applies
++# only where its warm-up probe matches the default config byte for byte.
++_A16W16_TILES = {
++    (8, 7168, 8192): _a16w16_tile(16, 16, 8),
++    (16, 7168, 8192): _a16w16_tile(16, 32),
++    (56, 7168, 8192): _a16w16_tile(64, 32),
++    (64, 7168, 8192): _a16w16_tile(64, 32),
++    (8, 8192, 3584): _a16w16_tile(16, 16),
++    (16, 8192, 3584): _a16w16_tile(16, 32),
++    (56, 8192, 3584): _a16w16_tile(64, 32),
++    (64, 8192, 3584): _a16w16_tile(64, 32),
++    (8, 8192, 1024): _a16w16_tile(16, 16),
++    (16, 8192, 1024): _a16w16_tile(16, 32),
++}
+ # Unpooler GEMM fused with the next FFN boundary's norms at decode / verify widths.
+ _FUSED_UNPOOL_BOUNDARY = envs.SGLANG_MUSE_FUSED_UNPOOL_BOUNDARY.get()
+ # TP8 verify widths of 80+ rows: each rank computes its shard of the replicated pooler
+@@ -2233,7 +2263,8 @@ class MuseSparkTextForCausalLM(nn.Module):
+         # DFlash draft MLP's small-M GEMMs on the aiter Triton a16w16 kernel. The
+         # attention O projection (K = 1024) takes that kernel by default.
+         register_gfx950_unquantized_gemm_shapes(
+-            triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS
++            triton_a16w16=_DRAFT_TRITON_A16W16_GEMMS,
++            triton_a16w16_tiles=_A16W16_TILES,
+         )
+         if getattr(config, "inference_moe_w13_interleaved", False):
+             raise ValueError("Interleaved expert checkpoints are not supported")

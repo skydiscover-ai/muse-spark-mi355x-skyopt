@@ -1,0 +1,579 @@
+From d161dfcc39641f7ca5b492d85c544e18f75c053d Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Sun, 1 Nov 2026 02:49:50 +0000
+Subject: [PATCH 015/103] part 16: enforce the aiter registered input pool
+ split and its ownership; 8-rank byte-equality test of the registered
+ collectives
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/kernels/ops/muse_spark/moe_shard.py    |  16 +-
+ .../device_communicators/aiter_pool_layout.py |  63 +++++++
+ sglang/srt/distributed/parallel_state.py      |  32 +++-
+ .../test_aiter_registered_input.py            |  99 ++++++++++
+ .../test_aiter_registered_input_tp8.py        | 173 ++++++++++++++++++
+ .../test_crossrank_invariants.py              |  25 ++-
+ 6 files changed, 398 insertions(+), 10 deletions(-)
+ create mode 100644 sglang/srt/distributed/device_communicators/aiter_pool_layout.py
+ create mode 100644 test/registered/kernels/ops/communication/test_aiter_registered_input_tp8.py
+
+diff --git a/sglang/kernels/ops/muse_spark/moe_shard.py b/sglang/kernels/ops/muse_spark/moe_shard.py
+index 178d5ee9..f26c9f1b 100644
+--- a/sglang/kernels/ops/muse_spark/moe_shard.py
++++ b/sglang/kernels/ops/muse_spark/moe_shard.py
+@@ -22,6 +22,7 @@ from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+ from aiter.jit.core import AITER_CSRC_DIR
+ 
+ from sglang.kernels.jit.utils import cache_once, load_jit
++from sglang.srt.distributed.device_communicators.aiter_pool_layout import layout_supported, upper_half_offset
+ 
+ from sglang.srt.utils.active_log import log_once, seen as _proof_seen
+ 
+@@ -134,6 +135,12 @@ def prepare_moe_shard(device: torch.device, communicator: CustomAllreduce | None
+     _empty_i32(device)
+     index = device.index if device.index is not None else torch.cuda.current_device()
+     ok = _device_fits(index)
++    if ok and communicator is not None:
++        # the row buffers share aiter's registered input pool (aiter_pool_layout): only while aiter's eager
++        # copy-ins stay in its lower half and its internals have the layout this file reads
++        ok, why = layout_supported(communicator)
++        if not ok:
++            logger.warning("moe_shard disabled: %s", why)
+     if ok:
+         try:
+             _moe_shard_module().residency_check(index)
+@@ -238,7 +245,7 @@ def moe_shard_supported(m: int, row_bytes: int, communicator: CustomAllreduce |
+         and "input" in pool
+         and MIN_ROWS <= m <= MAX_ROWS
+         and m % 8 == 0
+-        and m * row_bytes + FULL_TAG_BYTES <= pool["input"].max_size // 2
++        and m * row_bytes + FULL_TAG_BYTES <= pool["input"].max_size - upper_half_offset(pool["input"].max_size)
+         and _RESIDENT.get(torch.cuda.current_device(), False)
+     )
+ 
+@@ -246,8 +253,9 @@ def moe_shard_supported(m: int, row_bytes: int, communicator: CustomAllreduce |
+ def _row_buffer(communicator: CustomAllreduce):
+     """(registered base ptr, byte offset, mimic) of the row buffer: the upper half of
+     AITER's registered input pool, which no custom all-reduce reaches (inputs go to
+-    the lower half, eager ones up to 64 MiB of the 1 GiB pool; captured ones use their
+-    own registered tensors). One buffer serves every call, eager or captured: ranks pass a
++    the lower half, eager ones up to aiter's eager cutoff, which prepare_moe_shard
++    requires to fit there (aiter_pool_layout); captured ones use their own registered
++    tensors). One buffer serves every call, eager or captured: ranks pass a
+     collective, a publish or an arrival tag between two calls that write the same region,
+     except a chain front -> experts -> full tail layer, which has none between front and
+     tail, so every front keeps its gathered rows past every full tail region
+@@ -256,7 +264,7 @@ def _row_buffer(communicator: CustomAllreduce):
+     capturing = torch.cuda.is_current_stream_capturing()
+     assert not capturing or communicator._IS_CAPTURING
+     pool = communicator._pool["input"]
+-    return pool.data_ptr, pool.max_size // 2, communicator._IS_CAPTURING and not capturing
++    return pool.data_ptr, upper_half_offset(pool.max_size), communicator._IS_CAPTURING and not capturing
+ 
+ 
+ def moe_tail(
+diff --git a/sglang/srt/distributed/device_communicators/aiter_pool_layout.py b/sglang/srt/distributed/device_communicators/aiter_pool_layout.py
+new file mode 100644
+index 00000000..894155a5
+--- /dev/null
++++ b/sglang/srt/distributed/device_communicators/aiter_pool_layout.py
+@@ -0,0 +1,63 @@
++"""How sglang shares aiter's registered eager input pool (``CustomAllreduce._pool["input"]``) on ROCm.
++
++The pool is ``max_size`` bytes (1 GiB by default), registered for IPC on every rank. Two users share it:
++
++* the lower half ``[0, max_size // 2)``: eager collective inputs. aiter copies an eager all-reduce /
++  reduce-scatter / all-gather input to the pool base (bounded by its eager size cutoff,
++  ``CustomAllreduce._car_max_size``, 64 MiB by default), and ``GroupCoordinator.ca_input_buffer`` lets a
++  producer write a collective's input there directly so that copy is skipped;
++* the upper half ``[max_size // 2, max_size)``: the row buffers of the Muse Spark moe_shard kernels
++  (``sglang.kernels.ops.muse_spark.moe_shard``), which peers read and write over IPC.
++
++The split is only safe while aiter's eager cutoff stays inside the lower half, so moe_shard checks
++``layout_supported`` once at load and stays off otherwise. The attributes read here are aiter internals,
++checked against aiter 0.1.21 (``_pool["input"].data_ptr`` / ``.max_size`` / ``.uncached``, ``_ptr``,
++``_IS_CAPTURING``, ``_car_max_size``); another layout disables both pool users rather than guessing.
++"""
++
++from typing import Optional, Tuple
++
++
++def lower_half_bytes(pool_bytes: int) -> int:
++    """Bytes at the pool base that eager collective inputs (copied in or produced in place) may use."""
++    return int(pool_bytes) // 2
++
++
++def upper_half_offset(pool_bytes: int) -> int:
++    """Byte offset of the moe_shard row-buffer region (the rest of the pool)."""
++    return int(pool_bytes) // 2
++
++
++def eager_ceiling_bytes(communicator) -> Optional[int]:
++    """aiter's eager custom all-reduce size cutoff in bytes (the largest input it copies to the pool base), or None
++    when this aiter does not expose it."""
++    car = getattr(communicator, "_car_max_size", None)
++    return car if isinstance(car, int) and not isinstance(car, bool) else None
++
++
++def layout_supported(communicator) -> Tuple[bool, str]:
++    """(ok, reason): whether ``communicator`` exposes the aiter internals both pool users rely on, with its eager
++    cutoff inside the lower half."""
++    pool = getattr(communicator, "_pool", None)
++    try:
++        buf = pool["input"] if pool is not None and "input" in pool else None
++    except Exception:  # noqa: BLE001 - any other pool container
++        buf = None
++    if buf is None:
++        return False, "no registered input pool"
++    max_size = getattr(buf, "max_size", None)
++    if not isinstance(max_size, int) or max_size <= 0 or not isinstance(getattr(buf, "data_ptr", None), int):
++        return False, "unexpected registered input pool layout"
++    if not isinstance(getattr(communicator, "_ptr", None), int):
++        return False, "no communicator handle"
++    if not isinstance(getattr(communicator, "_IS_CAPTURING", None), bool):
++        return False, "no capture flag"
++    ceiling = eager_ceiling_bytes(communicator)
++    if ceiling is None:
++        return False, "aiter eager size cutoff unknown"
++    if ceiling > lower_half_bytes(max_size):
++        return False, (
++            f"aiter eager size cutoff {ceiling} B exceeds the lower half of the {max_size} B registered pool "
++            f"(AITER_CUSTOM_AR_MAX_SIZE): eager copy-ins would reach the moe_shard rows"
++        )
++    return True, ""
+diff --git a/sglang/srt/distributed/parallel_state.py b/sglang/srt/distributed/parallel_state.py
+index abc6ab4c..8f09deb7 100644
+--- a/sglang/srt/distributed/parallel_state.py
++++ b/sglang/srt/distributed/parallel_state.py
+@@ -46,6 +46,7 @@ from torch.distributed import Backend, ProcessGroup
+ 
+ from sglang.srt import platforms
+ from sglang.srt.compilation.compilation_config import register_split_op
++from sglang.srt.distributed.device_communicators.aiter_pool_layout import lower_half_bytes
+ from sglang.srt.distributed.utils import (
+     all_gather_single,
+     reduce_scatter_single,
+@@ -1056,9 +1057,11 @@ class GroupCoordinator:
+             assert not ca_comm.disabled
+             if self._in_ca_pool(input_) and not getattr(ca_comm, "_IS_CAPTURING", False):
+                 # the producer wrote the registered pool: the same kernel on the same pointer, no copy-in
++                self._check_ca_pool_intact("all_reduce")
+                 self._log_registered_input("all_reduce", input_)
+                 out = ca_comm.all_reduce(input_, registered_input=True)
+             else:
++                self._note_ca_pool_copy_in(ca_comm)
+                 out = ca_comm.custom_all_reduce(input_)
+         elif outplace_all_reduce_method == "qr":
+             assert not qr_comm.disabled
+@@ -1214,7 +1217,10 @@ class GroupCoordinator:
+             return True
+         registered = self._in_ca_pool(input)
+         if registered:
++            self._check_ca_pool_intact("reduce_scatter")
+             self._log_registered_input("reduce_scatter", input)
++        else:
++            self._note_ca_pool_copy_in(ca_comm)
+         ca_comm.reduce_scatter(input, output, registered=registered)
+         return True
+ 
+@@ -1373,10 +1379,12 @@ class GroupCoordinator:
+                     output.zero_()
+                 return
+             elif self._in_ca_pool(input):
++                self._check_ca_pool_intact("all_gather")
+                 self._log_registered_input("all_gather", input)
+                 ca_comm.all_gather_reg(input, out=output, dim=0)
+                 return
+             else:
++                self._note_ca_pool_copy_in(ca_comm)
+                 ca_comm.all_gather_unreg(input, out=output, dim=0)
+                 return
+ 
+@@ -1460,10 +1468,11 @@ class GroupCoordinator:
+         for d in shape:
+             numel *= int(d)
+         nbytes = numel * dtype.itemsize
+-        # the lower half only: moe_shard keeps its row buffers in the upper half (moe_shard.py _row_buffer), and the
+-        # aiter eager windows never pass max_size / 2, so a producer here can never reach a peer's moe_shard rows
+-        if nbytes == 0 or nbytes % 16 or nbytes > pool.numel() // 2:
++        # the lower half only (aiter_pool_layout): moe_shard keeps its row buffers in the upper half, and moe_shard
++        # runs only while aiter's eager cutoff stays in the lower half, so a producer here never reaches its rows
++        if nbytes == 0 or nbytes % 16 or nbytes > lower_half_bytes(pool.numel()):
+             return None
++        self._ca_pool_overwritten = False  # the producer's bytes are now the pool base's
+         return pool[:nbytes].view(dtype).view(*shape)
+ 
+     def _in_ca_pool(self, t: torch.Tensor) -> bool:
+@@ -1472,10 +1481,25 @@ class GroupCoordinator:
+         return (
+             pool is not None
+             and t.data_ptr() == pool.data_ptr()
+-            and t.numel() * t.element_size() <= pool.numel() // 2  # the lower half, as ca_input_buffer
++            and t.numel() * t.element_size() <= lower_half_bytes(pool.numel())  # the lower half, as ca_input_buffer
+             and not torch.cuda.is_current_stream_capturing()
+         )
+ 
++    def _note_ca_pool_copy_in(self, ca_comm) -> None:
++        """An eager aiter collective is about to copy its input to the pool base: a buffer handed out by
++        ca_input_buffer and not yet consumed would be overwritten."""
++        if getattr(self, "_ca_pool_tensor", None) is not None and not getattr(ca_comm, "_IS_CAPTURING", False):
++            self._ca_pool_overwritten = True
++
++    def _check_ca_pool_intact(self, op: str) -> None:
++        """Ownership check for the ca_input_buffer contract (the buffer feeds exactly the next eager collective of
++        this group): no eager copy-in may have overwritten the pool base since the buffer was handed out."""
++        if getattr(self, "_ca_pool_overwritten", False):
++            raise RuntimeError(
++                f"{op} on a ca_input_buffer tensor after another eager collective of group {getattr(self, 'unique_name', '?')!r} "
++                "copied its input over the registered pool base: the producer's bytes are gone"
++            )
++
+     def _log_registered_input(self, op: str, t: torch.Tensor) -> None:
+         if not _proof_seen(("registered_input", op)):  # one-time path-active line per collective
+             log_once(
+diff --git a/test/registered/kernels/ops/communication/test_aiter_registered_input.py b/test/registered/kernels/ops/communication/test_aiter_registered_input.py
+index 8c4a653d..f83a1646 100644
+--- a/test/registered/kernels/ops/communication/test_aiter_registered_input.py
++++ b/test/registered/kernels/ops/communication/test_aiter_registered_input.py
+@@ -5,6 +5,8 @@ all_gather_reg) instead of copying the input there first.
+ * CPU: the GroupCoordinator dispatch with a stand-in communicator: the registered call is taken exactly for an input
+   at the pool base, never under capture, and the copy-in call (unchanged arguments) for everything else;
+   ca_input_buffer's refusals.
++* CPU: the ownership check (a registered collective whose pool base an intervening eager copy-in overwrote raises) and
++  the shared pool layout (aiter_pool_layout): the split both users read, and the conditions moe_shard requires.
+ * One GPU: the producers' ``out=`` (Muse Triton MoE finalize, FlyDSL per-slot finalize) write bytes equal to their
+   default allocation.
+ The 8-rank byte equality of the collectives (pool-written vs copied-in input) is test_aiter_registered_input_tp8.py.
+@@ -157,6 +159,103 @@ def test_all_gather_dispatch(group):
+     assert ca.calls[-1] == ("all_gather_reg",)
+ 
+ 
++@pytest.mark.parametrize("op", ["all_reduce", "reduce_scatter", "all_gather"])
++def test_overwritten_pool_base_raises(group, op):
++    g, _ = group
++    t = g.ca_input_buffer((64, 128), torch.bfloat16)
++    other = torch.ones(64, 128, dtype=torch.bfloat16)
++    g._all_reduce_out_place(other, "ca")  # an eager copy-in to the pool base before t's collective
++    with pytest.raises(RuntimeError, match="copied its input over the registered pool base"):
++        if op == "all_reduce":
++            g._all_reduce_out_place(t, "ca")
++        elif op == "reduce_scatter":
++            g._maybe_aiter_reduce_scatter(torch.empty(8, 128, dtype=torch.bfloat16), t)
++        else:
++            g._all_gather_into_tensor(torch.empty(512, 128, dtype=torch.bfloat16), t)
++
++
++def test_fresh_buffer_after_copy_in_is_fine(group):
++    g, capturing = group
++    ca = g.ca_comm
++    g.ca_input_buffer((64, 128), torch.bfloat16)  # abandoned: its producer never ran a collective
++    g._maybe_aiter_reduce_scatter(torch.empty(8, 128, dtype=torch.bfloat16), torch.ones(64, 128, dtype=torch.bfloat16))
++    t = g.ca_input_buffer((64, 128), torch.bfloat16)  # a new hand-out owns the pool base again
++    g._all_reduce_out_place(t, "ca")
++    assert ca.calls[-1] == ("all_reduce", True, True, False)
++    g._all_reduce_out_place(t, "ca")  # read again, nothing in between: still intact
++    assert ca.calls[-1] == ("all_reduce", True, True, False)
++    # copy-ins inside the capture context never mark the pool (graph buffers / warmup mimic)
++    t = g.ca_input_buffer((64, 128), torch.bfloat16)
++    ca._IS_CAPTURING = True
++    g._all_reduce_out_place(torch.ones(64, 128, dtype=torch.bfloat16), "ca")
++    ca._IS_CAPTURING = False
++    g._all_reduce_out_place(t, "ca")
++    assert ca.calls[-1] == ("all_reduce", True, True, False)
++
++
++def _layout_comm(max_size=1 << 30, car=64 << 20):
++    from sglang.srt.distributed.device_communicators import aiter_pool_layout  # noqa: F401
++
++    c = type("C", (), {})()
++    c._pool = {"input": type("B", (), {"max_size": max_size, "data_ptr": 4096, "uncached": False})()}
++    c._ptr, c._IS_CAPTURING, c._car_max_size = 12345, False, car
++    return c
++
++
++def test_pool_layout_split_and_conditions():
++    from sglang.srt.distributed.device_communicators.aiter_pool_layout import (
++        layout_supported,
++        lower_half_bytes,
++        upper_half_offset,
++    )
++
++    for n in (1 << 30, 1 << 16, (1 << 20) + 16):
++        assert lower_half_bytes(n) == upper_half_offset(n)
++    assert layout_supported(_layout_comm()) == (True, "")
++    assert layout_supported(_layout_comm(car=1 << 29))[0]  # exactly the lower half
++    ok, why = layout_supported(_layout_comm(car=(1 << 29) + 16))
++    assert not ok and "AITER_CUSTOM_AR_MAX_SIZE" in why
++    for attr in ("_car_max_size", "_ptr", "_IS_CAPTURING", "_pool"):
++        c = _layout_comm()
++        delattr(c, attr)
++        assert not layout_supported(c)[0], attr
++    c = _layout_comm()
++    c._car_max_size = True  # a flag is not a size
++    assert not layout_supported(c)[0]
++
++
++def test_producer_bound_is_the_shared_split(group):
++    from sglang.srt.distributed.device_communicators.aiter_pool_layout import lower_half_bytes
++
++    g, _ = group
++    half = lower_half_bytes(g.ca_comm._pool["input"].max_size)
++    assert g.ca_input_buffer((half // 2,), torch.bfloat16) is not None
++    assert g.ca_input_buffer((half // 2 + 8,), torch.bfloat16) is None
++
++
++def test_moe_shard_uses_the_upper_half_and_requires_the_layout(monkeypatch):
++    pytest.importorskip("aiter")
++    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
++
++    from sglang.kernels.ops.muse_spark import moe_shard as ms
++    from sglang.srt.distributed.device_communicators.aiter_pool_layout import upper_half_offset
++
++    src = _layout_comm()
++    c = object.__new__(CustomAllreduce)
++    c.__dict__.update(src.__dict__)
++    c.disabled, c.world_size = False, 8
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
++    ptr, offset, mimic = ms._row_buffer(c)
++    assert (ptr, offset, mimic) == (4096, upper_half_offset(1 << 30), False)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setitem(ms._RESIDENT, 0, True)
++    room = (1 << 30) - upper_half_offset(1 << 30) - ms.FULL_TAG_BYTES
++    m = ms.MIN_ROWS
++    assert ms.moe_shard_supported(m, room // m, c)
++    assert not ms.moe_shard_supported(m, room // m + 1, c)
++    c.disabled = True  # a stand-in handle: CustomAllreduce.close() must not dispose it
++
++
+ gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+ 
+ 
+diff --git a/test/registered/kernels/ops/communication/test_aiter_registered_input_tp8.py b/test/registered/kernels/ops/communication/test_aiter_registered_input_tp8.py
+new file mode 100644
+index 00000000..cfd0b205
+--- /dev/null
++++ b/test/registered/kernels/ops/communication/test_aiter_registered_input_tp8.py
+@@ -0,0 +1,173 @@
++"""Eager aiter collectives on 8 ranks: a producer-written registered input (ca_input_buffer) gives the same bytes as
++the copied-in input (ROCm).
++
++Run: torchrun --nproc-per-node 8 test_aiter_registered_input_tp8.py   (pytest launches it; skips without 8 GPUs)
++
++Per rank, at the Muse Spark served shapes, each collective runs twice on the same values through GroupCoordinator:
++once from an ordinary tensor (aiter copies it to its registered pool: custom_all_reduce / reduce_scatter(registered=
++False) / all_gather_unreg) and once from the pool base itself, written by the producer through ca_input_buffer
++(all_reduce(registered_input=True) / reduce_scatter(registered=True) / all_gather_reg):
++  AR  all_reduce of the expert output [rows, 4096] bf16, rows 8..4096;
++  RS  reduce_scatter of the padded expert output [rows, 4096] bf16 (prefill sequence parallel);
++  AG  all_gather of the packed MXFP4 rows [rows, 2240] uint8 (as bf16 words) and of bf16 [rows, 4096] rows.
++The two outputs must be byte-equal on every rank, each run must have taken the intended aiter entry point (counted on
++the communicator), and the all-reduce output must be byte-identical across ranks. The real communicator must also
++satisfy the pool layout the pool users rely on (aiter_pool_layout.layout_supported). Exit status = mismatches.
++"""
++
++import hashlib
++import os
++import socket
++import subprocess
++import sys
++import zlib
++
++import pytest
++import torch
++import torch.distributed as dist
++
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=180, suite="stage-c-test-large-8-gpu-amd-mi35x")
++
++_AR_ROWS = (8, 64, 512, 2048, 4096)
++_RS_ROWS = (64, 512, 4096)
++_AG_ROWS = (1, 8, 128, 1024)
++
++
++def _values(shape, dtype, seed, device):
++    g = torch.Generator(device=device).manual_seed(seed)
++    if dtype == torch.uint8:
++        return torch.randint(0, 256, shape, generator=g, device=device, dtype=torch.uint8)
++    return (torch.randn(shape, generator=g, device=device) * 0.5).to(dtype)
++
++
++def _count(ca, calls):
++    def wrap(name, key):
++        fn = getattr(ca, name)
++
++        def w(*a, **k):
++            calls.append(key(a, k))
++            return fn(*a, **k)
++
++        setattr(ca, name, w)
++
++    wrap("all_reduce", lambda a, k: ("all_reduce", bool(k.get("registered_input", False))))
++    wrap("custom_all_reduce", lambda a, k: ("custom_all_reduce",))
++    wrap("reduce_scatter", lambda a, k: ("reduce_scatter", bool(k.get("registered", False))))
++    wrap("all_gather_reg", lambda a, k: ("all_gather_reg",))
++    wrap("all_gather_unreg", lambda a, k: ("all_gather_unreg",))
++
++
++def main():
++    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
++    torch.cuda.set_device(rank)
++    dev = torch.device("cuda", rank)
++    from sglang.srt.distributed import parallel_state as ps
++
++    ps.init_distributed_environment(world_size=world, rank=rank, local_rank=rank, backend="nccl")
++    group = ps.init_model_parallel_group([list(range(world))], rank, "nccl", group_name="registered_input_tp8")
++    ca = group.ca_comm
++    assert ca is not None and not ca.disabled and group._ca_input_pool() is not None, "no aiter registered input pool"
++    calls = []
++    _count(ca, calls)
++    bad, engaged = [], {"AR": 0, "RS": 0, "AG": 0}
++    from sglang.srt.distributed.device_communicators.aiter_pool_layout import layout_supported
++
++    ok, why = layout_supported(ca)
++    if not ok:
++        bad.append(f"pool layout: {why}")
++
++    def pair(tag, shape, dtype, run, want_copy, want_reg):
++        src = _values(shape, dtype, zlib.crc32(f"{tag}{shape}{dtype}".encode()) + 7919 * rank, dev)
++        del calls[:]
++        ref = run(src.clone())
++        copy_calls = list(calls)
++        buf = group.ca_input_buffer(shape, dtype)
++        if buf is None:
++            bad.append(f"{tag} {shape}: ca_input_buffer refused")
++            return None
++        buf.copy_(src)
++        del calls[:]
++        got = run(buf)
++        reg_calls = list(calls)
++        if not torch.equal(got.view(torch.uint8), ref.view(torch.uint8)):
++            bad.append(f"{tag} {shape} {dtype}: registered != copied-in")
++        if want_copy not in copy_calls or want_reg not in reg_calls:
++            bad.append(f"{tag} {shape}: paths copy {copy_calls} registered {reg_calls}")
++        else:
++            engaged[tag.split()[0]] += 1
++        return got
++
++    for rows in _AR_ROWS:
++        out = pair("AR", (rows, 4096), torch.bfloat16, group.all_reduce, ("custom_all_reduce",), ("all_reduce", True))
++        if out is not None:
++            digest = hashlib.sha1(out.view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
++            digests = [None] * world
++            dist.all_gather_object(digests, digest)
++            if len(set(digests)) != 1:
++                bad.append(f"AR ({rows}, 4096): outputs differ across ranks")
++
++    def reduce_scatter(x):
++        out = torch.empty((x.shape[0] // world, x.shape[1]), dtype=x.dtype, device=x.device)
++        group.reduce_scatter_tensor(out, x)
++        return out
++
++    for rows in _RS_ROWS:
++        pair("RS", (rows, 4096), torch.bfloat16, reduce_scatter, ("reduce_scatter", False), ("reduce_scatter", True))
++
++    def all_gather(x):
++        words = x.view(torch.bfloat16) if x.dtype == torch.uint8 else x
++        out = torch.empty((world * words.shape[0], words.shape[1]), dtype=words.dtype, device=words.device)
++        group.all_gather_into_tensor(out, words)
++        return out
++
++    for rows in _AG_ROWS:
++        pair("AG pack", (rows, 2240), torch.uint8, all_gather, ("all_gather_unreg",), ("all_gather_reg",))
++        pair("AG rows", (rows, 4096), torch.bfloat16, all_gather, ("all_gather_unreg",), ("all_gather_reg",))
++
++    for tag, n in engaged.items():
++        if n == 0:
++            bad.append(f"{tag}: the registered path never engaged")
++    flag = torch.tensor([len(bad)], device=dev)
++    dist.all_reduce(flag)
++    if rank == 0:
++        print(f"engaged {engaged}; failures (all ranks): {int(flag.item())}", flush=True)
++    if bad:
++        print(f"rank {rank} failures: {bad}", flush=True)
++    dist.barrier()
++    return int(flag.item())
++
++
++@pytest.mark.skipif("RANK" not in os.environ, reason="torchrun worker entry")
++def test_aiter_registered_input_tp8():
++    assert main() == 0
++
++
++def _free_port():
++    """A free TCP port from 20000-29999 (below the ephemeral range)."""
++    for port in range(20000 + os.getpid() % 9000, 30000):
++        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
++            try:
++                s.bind(("127.0.0.1", port))
++            except OSError:
++                continue
++            return port
++    raise RuntimeError("no free port in 20000-29999")
++
++
++def test_aiter_registered_input_tp8_torchrun():
++    """Launch this file under torch.distributed.run on 8 GPUs (each rank runs main(); exit status = mismatches)."""
++    if "RANK" in os.environ:
++        pytest.skip("already a torchrun worker")
++    if not (torch.cuda.is_available() and torch.version.hip is not None and torch.cuda.device_count() >= 8):
++        pytest.skip("needs 8 ROCm GPUs")
++    cmd = [sys.executable, "-m", "torch.distributed.run", "--nnodes=1", "--nproc-per-node=8",
++           "--master-addr=127.0.0.1", f"--master-port={_free_port()}", __file__]
++    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
++    print(r.stdout[-6000:])
++    assert r.returncode == 0, r.stdout[-6000:]
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/test/registered/kernels/ops/communication/test_crossrank_invariants.py b/test/registered/kernels/ops/communication/test_crossrank_invariants.py
+index 39eeb9ee..4e538430 100644
+--- a/test/registered/kernels/ops/communication/test_crossrank_invariants.py
++++ b/test/registered/kernels/ops/communication/test_crossrank_invariants.py
+@@ -2,7 +2,8 @@
+ library on the source files (no GPU; under pytest, registered for upstream's AMD jit-kernel-unit stage).
+ 
+ 1. Pool halves: the pool-base producer path (GroupCoordinator.ca_input_buffer / _in_ca_pool) stays in the lower half of
+-   the aiter registered input pool; moe_shard's row buffers live in the upper half. Both bounds read `pool.numel() // 2`.
++   the aiter registered input pool; moe_shard's row buffers live in the upper half. Both sides read the split from
++   aiter_pool_layout (lower_half_bytes / upper_half_offset), which agree.
+ 2. Invariant S (stream order): moe_shard's rank-local hand-off counters / XCD tile tags and the aiter Signal slots it
+    shares are reused call after call on the assumption that every moe_shard / aiter launch is ordered on ONE stream
+    (the forward stream). No module of the Muse MoE / moe_shard path may switch streams: no `with ...stream(...)`
+@@ -21,6 +22,8 @@ register_amd_ci(est_time=10, stage="jit-kernel-unit", runner_config="amd")
+ 
+ _SGLANG = os.path.dirname(importlib.util.find_spec("sglang").origin)  # the package dir, located without importing it
+ _PS = os.path.join(_SGLANG, "srt", "distributed", "parallel_state.py")
++_MOE_SHARD = os.path.join(_SGLANG, "kernels", "ops", "muse_spark", "moe_shard.py")
++_LAYOUT = os.path.join(_SGLANG, "srt", "distributed", "device_communicators", "aiter_pool_layout.py")
+ _STREAM_DIRS = [os.path.join(_SGLANG, "srt", "rocm_muse_spark"), os.path.join(_SGLANG, "kernels", "ops", "muse_spark")]
+ 
+ 
+@@ -50,7 +53,25 @@ def test_pool_base_producer_stays_in_lower_half():
+     for name in ("ca_input_buffer", "_in_ca_pool"):
+         bounds = _half_pool_bounds(_func(tree, "GroupCoordinator", name))
+         assert bounds, f"{name}: no pool-size bound found"
+-        assert all(b == "pool.numel()//2" for b in bounds), f"{name}: bound(s) {bounds} not the lower half"
++        assert all(b == "lower_half_bytes(pool.numel())" for b in bounds), f"{name}: bound(s) {bounds} not the lower half"
++
++
++def _module_funcs(path):
++    return {n.name: n for n in ast.parse(open(path).read()).body if isinstance(n, ast.FunctionDef)}
++
++
++def test_moe_shard_rows_start_at_the_shared_split():
++    funcs = _module_funcs(_MOE_SHARD)
++    src = ast.unparse(funcs["_row_buffer"])
++    assert "upper_half_offset(pool.max_size)" in src and "max_size // 2" not in src
++    assert "upper_half_offset(" in ast.unparse(funcs["moe_shard_supported"])
++    assert "layout_supported(communicator)" in ast.unparse(funcs["prepare_moe_shard"])
++    # the two halves meet: lower_half_bytes and upper_half_offset are the same split
++    spec = importlib.util.spec_from_file_location("_aiter_pool_layout", _LAYOUT)
++    layout = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(layout)
++    for n in (1 << 30, (1 << 30) + 16, 4096):
++        assert layout.lower_half_bytes(n) == layout.upper_half_offset(n) <= n - layout.upper_half_offset(n)
+ 
+ 
+ def _stream_switches(path):

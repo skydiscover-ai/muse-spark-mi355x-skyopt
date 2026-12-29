@@ -1,0 +1,99 @@
+From bd16d8b3b5e67f21da482cc1603e035549bd220a Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:23 +0000
+Subject: [PATCH 024/103] part 25: aiter backend pads the page-table storage
+ tail (startup-fault fix)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sglang/srt/layers/attention/aiter_backend.py | 21 ++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/sglang/srt/layers/attention/aiter_backend.py b/sglang/srt/layers/attention/aiter_backend.py
+index df2e96c3..f4477ad8 100755
+--- a/sglang/srt/layers/attention/aiter_backend.py
++++ b/sglang/srt/layers/attention/aiter_backend.py
+@@ -209,6 +209,19 @@ _MUSE_EXTEND_FP8_MIN_Q = 256
+ # Muse Spark long-prefill 2D tile config (BLOCK_M, num_warps, num_stages, TILE_SIZE,
+ # waves_per_eu) for 256+ query tokens: 90K cached + 5K new 5.57 -> 4.08 ms.
+ _MUSE_PREFILL_2D_CONFIG = (128, 4, 2, 128, 2)
++# Block-table tail pad (w08 / w03 Plan B fix, class E): aiter's unified_attention loads block-table entries for a whole KV tile
++# (TILE_SIZE / page_size of them) without a row mask (aiter _triton_kernels/attention/unified_attention.py:284 / :339), so the last
++# row of an exactly sized table is read up to TILE/page - 1 entries past its end: the hicache_c48 warm-up fault (crash6b s23,
++# kernel_unified_attention_2d). Every table the kernel indexes gets a zero storage tail of 2 x (largest tile 128 / page 16) = 16
++# int32; the logical shape, stride and every value the kernel uses are unchanged, so the output is bitwise unchanged.
++_UA_TABLE_TAIL_PAD = 2 * (128 // 16)
++
++
++def _ua_tail_padded_table(rows: int, cols: int, device) -> torch.Tensor:
++    """A zeroed int32 [rows, cols] table (stride (cols, 1)) whose storage has _UA_TABLE_TAIL_PAD zero entries after its end."""
++    storage = torch.zeros(rows * cols + _UA_TABLE_TAIL_PAD, dtype=torch.int32, device=device)
++    return storage[: rows * cols].view(rows, cols)
++
+ # Muse Spark 8-token verify on the unified 3D kernel: one 64-row tile per
+ # (request, KV head) and 256 split-KV segments (tuned for single-request decode).
+ _MUSE_VERIFY_BLOCK_M = 64
+@@ -1324,6 +1337,7 @@ class AiterAttnBackend(AttentionBackend):
+             page_table = torch.zeros(
+                 bs, max_blocks, dtype=torch.int32, device=self.device
+             )
++            page_table = _ua_tail_padded_table(bs, max_blocks, self.device)  # tail pad (unified_attention block-table load)
+ 
+         if self.use_sliding_window_kv_pool:
+             swa_slot_mapping = self.swa_kv_pool.full_to_swa_index_mapping.long()
+@@ -1334,6 +1348,7 @@ class AiterAttnBackend(AttentionBackend):
+                 swa_page_table = torch.zeros(
+                     bs, max_blocks, dtype=torch.int32, device=self.device
+                 )
++                swa_page_table = _ua_tail_padded_table(bs, max_blocks, self.device)  # tail pad
+ 
+         BLOCK_SIZE = 1024
+         grid = (bs, triton.cdiv(max(max_blocks, 1), BLOCK_SIZE))
+@@ -1408,6 +1423,7 @@ class AiterAttnBackend(AttentionBackend):
+             page_table = page_table_dest
+         else:
+             page_table = torch.zeros(bs, max_blocks, dtype=torch.int32, device=device)
++            page_table = _ua_tail_padded_table(bs, max_blocks, device)  # tail pad
+ 
+         if self.use_sliding_window_kv_pool:
+             swa_slot_mapping = self.swa_kv_pool.full_to_swa_index_mapping.long()
+@@ -1418,6 +1434,7 @@ class AiterAttnBackend(AttentionBackend):
+                 swa_page_table = torch.zeros(
+                     bs, max_blocks, dtype=torch.int32, device=device
+                 )
++                swa_page_table = _ua_tail_padded_table(bs, max_blocks, device)  # tail pad
+ 
+         BLOCK_SIZE = 1024
+         grid = (bs, triton.cdiv(max(max_blocks, 1), BLOCK_SIZE))
+@@ -1454,6 +1471,7 @@ class AiterAttnBackend(AttentionBackend):
+         max_blocks = max((max_kv_len + page_size - 1) // page_size, 1)
+ 
+         page_table = torch.zeros(bs, max_blocks, dtype=torch.int32, device=device)
++        page_table = _ua_tail_padded_table(bs, max_blocks, device)  # tail pad (unified_attention block-table load)
+ 
+         swa_slot_mapping = None
+         swa_page_table = None
+@@ -1462,6 +1480,7 @@ class AiterAttnBackend(AttentionBackend):
+             swa_page_table = torch.zeros(
+                 bs, max_blocks, dtype=torch.int32, device=device
+             )
++            swa_page_table = _ua_tail_padded_table(bs, max_blocks, device)  # tail pad
+ 
+         BLOCK_SIZE = 1024
+         grid = (bs, triton.cdiv(max_blocks, BLOCK_SIZE))
+@@ -3273,6 +3292,7 @@ class AiterAttnBackend(AttentionBackend):
+                 dtype=torch.int32,
+                 device=self.device,
+             )
++            self.cuda_graph_page_table = _ua_tail_padded_table(max_bs, max_num_blocks_per_seq, self.device)  # tail pad
+ 
+         if not self.skip_prefill:
+             self.cuda_graph_custom_mask = torch.zeros(
+@@ -3355,6 +3375,7 @@ class AiterAttnBackend(AttentionBackend):
+                 dtype=torch.int32,
+                 device=self.device,
+             )
++            self.cuda_graph_swa_page_table = _ua_tail_padded_table(max_bs, max_num_blocks_per_seq, self.device)  # tail pad
+             # SWA write-target buffer; refilled and bound onto forward_metadata
+             # in init_forward_metadata_out_graph before each replay.
+             # INVARIANT: rows past the last refilled n are zero. Its ONLY writer is

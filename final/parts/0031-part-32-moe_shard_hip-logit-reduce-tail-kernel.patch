@@ -1,0 +1,240 @@
+From 2b30a86b7143f73d6bd21779205d4d4811128537 Mon Sep 17 00:00:00 2001
+From: SkyOpt <skyopt@localhost>
+Date: Tue, 3 Nov 2026 15:37:24 +0000
+Subject: [PATCH 031/103] part 32: moe_shard_hip logit reduce + tail kernel
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../jit/csrc/muse_spark/moe_shard_hip.cuh     | 137 ++++++++++++------
+ 1 file changed, 93 insertions(+), 44 deletions(-)
+
+diff --git a/sglang/kernels/jit/csrc/muse_spark/moe_shard_hip.cuh b/sglang/kernels/jit/csrc/muse_spark/moe_shard_hip.cuh
+index 0f03c78e..029c6318 100644
+--- a/sglang/kernels/jit/csrc/muse_spark/moe_shard_hip.cuh
++++ b/sglang/kernels/jit/csrc/muse_spark/moe_shard_hip.cuh
+@@ -223,20 +223,26 @@ __device__ __forceinline__ void set_launch_info(int rank, int m) {
+   }
+ }
+ 
++// The wait reports, out of line: each printf expands to a long hostcall sequence, and inlined at every wait site it
++// was most of the kernels' code (front 74 -> 21 KB), all of it in the hot path's instruction stream.
++__attribute__((noinline)) __device__ void report_wait(int site, bool timed_out, int rank, int m) {
++  if (timed_out)
++    printf("moe_shard: hand-off wait (site %d) timed out after %llu ms: rank %d, %d rows, block %d\n", site,
++           static_cast<unsigned long long>(kSpinTicks / 100000), rank, m, static_cast<int>(blockIdx.x));
++  else
++    printf("moe_shard: hand-off wait (site %d) > %llu ms, still waiting: rank %d, %d rows, block %d\n", site,
++           static_cast<unsigned long long>(kWarnTicks / 100000), rank, m, static_cast<int>(blockIdx.x));
++}
++
+ // Called only inside a wait loop (after a failed poll); `warned` is the wait's own flag.
+ __device__ __forceinline__ void spin_check(uint64_t t0, int site, bool& warned) {
+   const uint64_t waited = __builtin_amdgcn_s_memrealtime() - t0;
+   if (waited > kWarnTicks && !warned) {
+     warned = true;
+-    if (blockIdx.x % 64 == 0)
+-      printf("moe_shard: hand-off wait (site %d) > %llu ms, still waiting: rank %d, %d rows, block %d\n", site,
+-             static_cast<unsigned long long>(kWarnTicks / 100000), launch_info()[0], launch_info()[1],
+-             static_cast<int>(blockIdx.x));
++    if (blockIdx.x % 64 == 0) report_wait(site, false, launch_info()[0], launch_info()[1]);
+   }
+   if (waited > kSpinTicks) {
+-    if (blockIdx.x % 64 == 0)
+-      printf("moe_shard: hand-off wait (site %d) timed out after %llu ms: rank %d, %d rows, block %d\n", site,
+-             static_cast<unsigned long long>(kSpinTicks / 100000), launch_info()[0], launch_info()[1], static_cast<int>(blockIdx.x));
++    if (blockIdx.x % 64 == 0) report_wait(site, true, launch_info()[0], launch_info()[1]);
+     __builtin_trap();
+   }
+ }
+@@ -914,6 +920,27 @@ __device__ __forceinline__ v4f sum_splits(__amdgpu_buffer_rsrc_t partial, int id
+   return s;
+ }
+ 
++// sum_splits of the columns idx + 0..3 and idx + 4..7 at once: all 2 kSplitK loads issued before the first add (left to
++// the scheduler, the register-limited tail keeps 2-6 of them in flight and waits an L2 round trip per pair); the same
++// ascending adds per column.
++template <int kSplitK, int kPol>
++__device__ __forceinline__ void sum_splits8(__amdgpu_buffer_rsrc_t partial, int idx, int split_stride, v4f& s0, v4f& s1) {
++  v4u v[2][kSplitK];
++#pragma unroll
++  for (int k = 0; k < kSplitK; ++k) {
++    v[0][k] = ld16<kPol>(partial, (idx + k * split_stride) * 4);
++    v[1][k] = ld16<kPol>(partial, (idx + 4 + k * split_stride) * 4);
++  }
++  __builtin_amdgcn_sched_barrier(0);
++  s0 = __builtin_bit_cast(v4f, v[0][0]);
++  s1 = __builtin_bit_cast(v4f, v[1][0]);
++#pragma unroll
++  for (int k = 1; k < kSplitK; ++k) {
++    s0 += __builtin_bit_cast(v4f, v[0][k]);
++    s1 += __builtin_bit_cast(v4f, v[1][k]);
++  }
++}
++
+ // ---------------------------------------------------------------------------
+ // Tail: sharded unpooler + gather + FFN boundary.
+ struct TailArgs {
+@@ -1003,7 +1030,7 @@ __global__ void __launch_bounds__(kThreads, 1) tail_kernel(
+   static_assert(!kTagged || (kNTiles * 64 == kTailCols && kSplitK == kFullSplitK), "shard tag region shape");
+ 
+   if constexpr (kFull) {
+-    constexpr int kE = kEH / kThreads;  // 16 columns per thread: col8(0), col8(1)
++    constexpr int kE = kEH / kThreads;  // 16 columns per thread
+     // F: Muse finalize, as muse_moe_finalize_vector_flydsl: per local slot the row
+     // scaled by bf16(gamma + gain) (bf16 round), RMS over it, score / rms weight,
+     // fp32 sum over slots in slot order, bf16 store, pushed into the row owner's
+@@ -1012,33 +1039,43 @@ __global__ void __launch_bounds__(kThreads, 1) tail_kernel(
+     // wave order (block_sum), mean = total / 4096 + eps, and 1 / v_sqrt_f32(mean) (rocdl.sqrt + an IEEE divide).
+     static_assert(kEH == 4 * kThreads * 4, "the flydsl finalize's column split: 4 chunks of 4 per thread");
+     {
+-      float scale[kE];
+-#pragma unroll
+-      for (int p = 0; p < kE / 8; ++p) {
+-        const v8bf g = load8(a.gamma + col8(p));
+-#pragma unroll
+-        for (int j = 0; j < 8; ++j) scale[p * 8 + j] = round_bf16(static_cast<float>(g[j]) + a.gain);
+-      }
+-      float fscale[16];  // the same scale at the flydsl columns of this thread (for the RMS)
++      // thread t owns the flydsl columns t * 4 + j + c * 1024 for the RMS and the weighted sum alike: every column's
++      // arithmetic is unchanged, so the order in which the threads hold them does not reach the output
++      float fscale[16];
+ #pragma unroll
+       for (int c = 0; c < 4; ++c) {
+         const v4bf g = *reinterpret_cast<const v4bf*>(a.gamma + threadIdx.x * 4 + c * 1024);
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) fscale[c * 4 + j] = round_bf16(static_cast<float>(g[j]) + a.gain);
+       }
+-      // All of a row's local slots at once (their row loads in flight together, one block reduction for all their sums
+-      // of squares), each slot's arithmetic exactly as before: per thread the flydsl-order sum of squares, block_sum's
+-      // butterfly and wave order per slot, then the weighted rows added in slot order.
++      // All of a row's local slots at once: the slot rows are loaded once, through one buffer resource per slot that is
++      // empty for a slot of another rank (its loads return zeros and touch no memory), so every load of the row is in
++      // flight together, with no branch between them; then per slot the flydsl-order sum of squares, block_sum's
++      // butterfly and wave order, and the weighted rows added in slot order from the same registers.
+       __shared__ float s_ssq[kTopK * kWaves];
+       for (int rj = blockIdx.x; rj < m; rj += kGrid) {
+         const int row = spread_row(rj, m);
+         bool local[kTopK];  // uniform per block
++        float score[kTopK];
+ #pragma unroll
+-        for (int slot = 0; slot < kTopK; ++slot) {
+-          const int e = a.ids[row * kTopK + slot];
+-          local[slot] = e >= a.local_start && e < a.local_start + a.num_local;
++        for (int h = 0; h < 2; ++h) {
++          const auto e4 = *reinterpret_cast<const int __attribute__((ext_vector_type(4)))*>(a.ids + row * kTopK + h * 4);
++          const v4f s4 = *reinterpret_cast<const v4f*>(a.scores + row * kTopK + h * 4);
++#pragma unroll
++          for (int j = 0; j < 4; ++j) {
++            local[h * 4 + j] = e4[j] >= a.local_start && e4[j] < a.local_start + a.num_local;
++            score[h * 4 + j] = s4[j];
++          }
+         }
+         const bf* y0 = a.y + static_cast<int64_t>(row * kTopK) * kEH;
++        v2u yv[kTopK][4];
++#pragma unroll
++        for (int slot = 0; slot < kTopK; ++slot) {
++          const auto ys = __builtin_amdgcn_make_buffer_rsrc(const_cast<bf*>(y0 + slot * kEH), 0, local[slot] ? kEH * 2 : 0,
++                                                            0x00020000);
++#pragma unroll
++          for (int c = 0; c < 4; ++c) yv[slot][c] = __builtin_amdgcn_raw_buffer_load_b64(ys, (threadIdx.x * 4 + c * 1024) * 2, 0, 0);
++        }
+         float ssq[kTopK];  // in the flydsl kernel's per-thread order
+ #pragma unroll
+         for (int slot = 0; slot < kTopK; ++slot) {
+@@ -1046,10 +1083,10 @@ __global__ void __launch_bounds__(kThreads, 1) tail_kernel(
+           if (local[slot]) {
+ #pragma unroll
+             for (int c = 0; c < 4; ++c) {
+-              const v4bf yv = *reinterpret_cast<const v4bf*>(y0 + slot * kEH + threadIdx.x * 4 + c * 1024);
++              const v4bf y4 = __builtin_bit_cast(v4bf, yv[slot][c]);
+ #pragma unroll
+               for (int j = 0; j < 4; ++j) {
+-                const float v = round_bf16(static_cast<float>(yv[j]) * fscale[c * 4 + j]);
++                const float v = round_bf16(static_cast<float>(y4[j]) * fscale[c * 4 + j]);
+                 ssq[slot] += v * v;
+               }
+             }
+@@ -1073,23 +1110,23 @@ __global__ void __launch_bounds__(kThreads, 1) tail_kernel(
+ #pragma unroll
+           for (int i = 0; i < kWaves; ++i) total += s_ssq[slot * kWaves + i];
+           const float mean = total * (1.0f / kEH) + a.fin_eps;
+-          const float w = a.scores[row * kTopK + slot] * (1.0f / __builtin_amdgcn_sqrtf(mean));
++          const float w = score[slot] * (1.0f / __builtin_amdgcn_sqrtf(mean));
+ #pragma unroll
+-          for (int p = 0; p < kE / 8; ++p) {
+-            const v8bf yv = load8(y0 + slot * kEH + col8(p));
++          for (int c = 0; c < 4; ++c) {
++            const v4bf y4 = __builtin_bit_cast(v4bf, yv[slot][c]);
+ #pragma unroll
+-            for (int j = 0; j < 8; ++j) acc[p * 8 + j] += w * round_bf16(static_cast<float>(yv[j]) * scale[p * 8 + j]);
++            for (int j = 0; j < 4; ++j) acc[c * 4 + j] += w * round_bf16(static_cast<float>(y4[j]) * fscale[c * 4 + j]);
+           }
+         }
+         __syncthreads();  // s_ssq is reused by the next row
+         const auto dst = buf(peer_rows(pp, row / rows, stage_off));
+         const int d = stage_row(a.rank, row) * kEH;
+ #pragma unroll
+-        for (int p = 0; p < kE / 8; ++p) {
+-          v8bf o;
++        for (int c = 0; c < 4; ++c) {
++          v4bf o;
+ #pragma unroll
+-          for (int j = 0; j < 8; ++j) o[j] = static_cast<bf>(acc[p * 8 + j]);
+-          st16<kSysPol>(dst, (d + col8(p)) * 2, __builtin_bit_cast(v4u, o));
++          for (int j = 0; j < 4; ++j) o[j] = static_cast<bf>(acc[c * 4 + j]);
++          st8<kSysPol>(dst, (d + threadIdx.x * 4 + c * 1024) * 2, o);
+         }
+       }
+       if constexpr (kSync) {  // the block's staging rows' tags in their owners' tag words, after one wait for all
+@@ -1215,8 +1252,8 @@ __global__ void __launch_bounds__(kThreads, 1) tail_kernel(
+     // 8 columns per thread: one 16-byte push per peer
+     auto push = [&](int, int row, int col) {
+       const int idx = row * kTailCols + col;
+-      const v4f s0 = sum_splits<kSplitK, kPartLoadPol<kXcdLocal>>(part, idx, m * kTailCols);
+-      const v4f s1 = sum_splits<kSplitK, kPartLoadPol<kXcdLocal>>(part, idx + 4, m * kTailCols);
++      v4f s0, s1;
++      sum_splits8<kSplitK, kPartLoadPol<kXcdLocal>>(part, idx, m * kTailCols, s0, s1);
+       v8bf o;
+ #pragma unroll
+       for (int j = 0; j < 4; ++j) {
+@@ -1626,18 +1663,30 @@ __global__ void __launch_bounds__(kThreads, 1) front_kernel(
+       for (int r = 0; r < kWorld; ++r) st8<kSysPol>(dst.r[r], row * kFrontRowBytes + (rank * kPoolCols + col) * 2, o);
+     };
+     const auto lpart = buf(a.lpartial);
+-    const auto logit_push = [&](int, int row, int col) {
+-      if (col >= kLogits) return;
+-      const int idx = row * kLogitCols + col;
+-      const int ls = m * kLogitCols;
+-      const v4f s = sum_splits<kLogitSplitK>(lpart, idx, ls) + sum_splits<kLogitSplitK>(lpart, idx + kLogits, ls) +
+-                    sum_splits<kLogitSplitK>(lpart, idx + 2 * kLogits, ls);
+-      const int d = row * kFrontRowBytes + kEH * 2 + (rank * kLogits + col) * 4;
+-#pragma unroll
+-      for (int r = 0; r < kWorld; ++r) st16<kSysPol>(dst.r[r], d, __builtin_bit_cast(v4u, s));
++    // logits: each of the 96 partial columns (high, low, low2 parts) sums its K splits on its own thread, so every
++    // split load of the tile is in flight at once (one memory round trip, not one per part); the high column's thread
++    // then adds (high + low) + low2 as the unsharded order does
++    __shared__ v4f s_lsum[kMaxRows / kLogitSplitK * kLogitCols / 4];
++    const int ls = m * kLogitCols;
++    const auto logit_sum = [&](int, int row, int col) {
++      s_lsum[((row - logit_slot * m / kLogitSplitK) * kLogitCols + col) / 4] =
++          sum_splits<kLogitSplitK>(lpart, row * kLogitCols + col, ls);
++    };
++    const auto logit_push = [&](int, int ks) {
++      __syncthreads();
++      const int r0 = ks * m / kLogitSplitK;
++      const int rows = (ks + 1) * m / kLogitSplitK - r0;
++      for (int i = threadIdx.x; i < rows * (kLogits / 4); i += kThreads) {
++        const int row = i / (kLogits / 4), col = (i % (kLogits / 4)) * 4;
++        const v4f* l = s_lsum + (row * kLogitCols + col) / 4;
++        const v4f s = l[0] + l[kLogits / 4] + l[2 * kLogits / 4];
++        const int d = (r0 + row) * kFrontRowBytes + kEH * 2 + (rank * kLogits + col) * 4;
++#pragma unroll
++        for (int r = 0; r < kWorld; ++r) st16<kSysPol>(dst.r[r], d, __builtin_bit_cast(v4u, s));
++      }
+     };
+     reduce_phase<kSplitK, kFrontNSub, kXcdLocal>(m, kNTiles, k, pool_push);
+-    reduce_phase<kLogitSplitK, kLogitNSub, false>(m, 1, k, logit_push, logit_slot, kNTiles);
++    reduce_phase_tagged<kLogitSplitK, kLogitNSub, false>(m, 1, k, logit_sum, logit_push, logit_slot, kNTiles);
+   }
+   // P3's row-invariant operands, issued after the pushes (as the tail's).
+   const int t = threadIdx.x;
